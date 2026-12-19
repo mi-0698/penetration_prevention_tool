@@ -1,0 +1,15 @@
+{
+  "name": "com.mi-0698.penetration_prevention_tool",
+  "version": "1.0.0",
+  "displayName": "Penetration_Prevention_Tool",
+  "description": "PhysBoneの貫通対策をするツール",
+  "unity": "2022.3",
+  "license": "MIT",
+  "author": {
+    "name": "mi00",
+    "url": "https://github.com/mi-0698"
+  },
+  "keywords": [],
+  "dependencies": {},
+  "vpmDependencies": {}
+}
