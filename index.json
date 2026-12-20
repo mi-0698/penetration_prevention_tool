@@ -22,6 +22,23 @@
           "vpmDependencies": {},
           "url": "https://github.com/mi-0698/penetration_prevention_tool/releases/download/v1.0.0/com.mi-0698.penetration_prevention_tool-1.0.0.zip",
           "zipSHA256": "c96437b6f7c8c88992deb7c9a4de11e55f7d02a802b9f689f0bedc7abec5f06b"
+        },
+        "1.1.0": {
+          "name": "com.mi-0698.penetration_prevention_tool",
+          "version": "1.1.0",
+          "displayName": "Penetration_Prevention_Tool",
+          "description": "PhysBoneの貫通対策をするツール",
+          "unity": "2022.3",
+          "license": "MIT",
+          "author": {
+            "name": "mi00",
+            "url": "https://github.com/mi-0698"
+          },
+          "keywords": [],
+          "dependencies": {},
+          "vpmDependencies": {},
+          "url": "https://github.com/mi-0698/penetration_prevention_tool/releases/download/v1.1.0/com.mi-0698.penetration_prevention_tool-1.1.0.zip",
+          "zipSHA256": "2afc620e314242774d9f17621fa3c13e12c63075aba434dedf4781f3d676cee9"
         }
       }
     }
