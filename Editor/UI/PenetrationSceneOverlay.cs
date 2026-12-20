@@ -1,7 +1,9 @@
 using System.Collections.Generic;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.Rendering;
 using VRC.Dynamics;
+using VRC.SDK3.Dynamics.PhysBone.Components;
 
 namespace PenetrationPrevention.Editor
 {
@@ -10,13 +12,85 @@ namespace PenetrationPrevention.Editor
     {
         public static PhysBonePenetrationGuard WindowTrackedGuard { get; set; }
 
+        private static PhysBonePenetrationGuard _highlightedGuard;
+        private static readonly List<PhysBoneGuardRule> _highlightedRules = new List<PhysBoneGuardRule>();
+        private static int _cachedHighlightSignature;
+        private static double _cachedHighlightTime;
+        private static readonly List<Vector3> _cachedHighlightMeshPts = new List<Vector3>(512);
+
         private static readonly Color ColorAutoCollider = new Color(0.22f, 0.74f, 0.97f, 0.65f);
+        private static readonly Color ColorOutfitCollider = new Color(0.32f, 0.84f, 0.68f, 0.72f);
         private static readonly Color ColorManualCollider = new Color(0.96f, 0.62f, 0.05f, 0.80f);
         private static readonly Color ColorSelectedCollider = new Color(0.15f, 0.90f, 1.00f, 1.00f);
         private static readonly Color ColorDisabledCollider = new Color(0.55f, 0.55f, 0.55f, 0.28f);
         private static readonly Color ColorPhysBone = new Color(0.30f, 0.85f, 0.55f, 0.65f);
         private static readonly Color ColorPhysBoneSelected = new Color(0.45f, 1.00f, 0.65f, 0.95f);
+        private static readonly Color ColorHighlightBone = new Color(1.00f, 0.68f, 0.10f, 1.00f);
+        private static readonly Color ColorHighlightRoot = new Color(1.00f, 0.95f, 0.35f, 1.00f);
+        private static readonly Color ColorHighlightMeshDot = new Color(1.00f, 0.82f, 0.18f, 0.85f);
+        private static readonly Color ColorHighlightRadius = new Color(1.00f, 0.55f, 0.15f, 0.78f);
         private static readonly Color ColorPenetration = new Color(0.95f, 0.25f, 0.25f, 0.95f);
+
+        public static PhysBoneGuardRule HighlightedRule => _highlightedRules.Count == 1 ? _highlightedRules[0] : null;
+
+        public static bool IsRuleHighlighted(PhysBoneGuardRule rule)
+        {
+            return rule != null && _highlightedRules.Contains(rule);
+        }
+
+        public static void SetHighlightedRule(PhysBonePenetrationGuard guard, PhysBoneGuardRule rule)
+        {
+            if (rule == null)
+            {
+                ClearHighlight();
+                return;
+            }
+            if (_highlightedGuard == guard && _highlightedRules.Count == 1 && _highlightedRules[0] == rule) return;
+            _highlightedGuard = guard;
+            _highlightedRules.Clear();
+            _highlightedRules.Add(rule);
+            _cachedHighlightSignature = 0;
+            _cachedHighlightMeshPts.Clear();
+            SceneView.RepaintAll();
+        }
+
+        public static void SetHighlightedRules(PhysBonePenetrationGuard guard, IReadOnlyList<PhysBoneGuardRule> rules)
+        {
+            if (rules == null || rules.Count == 0)
+            {
+                ClearHighlight();
+                return;
+            }
+            if (_highlightedGuard == guard && _highlightedRules.Count == rules.Count)
+            {
+                bool same = true;
+                for (int i = 0; i < rules.Count; i++)
+                {
+                    if (_highlightedRules[i] != rules[i]) { same = false; break; }
+                }
+                if (same) return;
+            }
+
+            _highlightedGuard = guard;
+            _highlightedRules.Clear();
+            for (int i = 0; i < rules.Count; i++)
+            {
+                if (rules[i] != null && rules[i].targetPhysBone != null) _highlightedRules.Add(rules[i]);
+            }
+            _cachedHighlightSignature = 0;
+            _cachedHighlightMeshPts.Clear();
+            SceneView.RepaintAll();
+        }
+
+        public static void ClearHighlight()
+        {
+            if (_highlightedGuard == null && _highlightedRules.Count == 0) return;
+            _highlightedGuard = null;
+            _highlightedRules.Clear();
+            _cachedHighlightSignature = 0;
+            _cachedHighlightMeshPts.Clear();
+            SceneView.RepaintAll();
+        }
 
         static PenetrationSceneOverlay()
         {
@@ -44,6 +118,29 @@ namespace PenetrationPrevention.Editor
             var guard = ResolveActiveGuard();
             if (guard == null) return;
 
+            bool hasHighlight = _highlightedGuard == guard && _highlightedRules.Count > 0;
+            HashSet<string> highlightLinkedCols = null;
+            HashSet<PhysBoneGuardRule> highlightedSet = null;
+            if (hasHighlight)
+            {
+                highlightLinkedCols = new HashSet<string>();
+                highlightedSet = new HashSet<PhysBoneGuardRule>();
+                for (int h = 0; h < _highlightedRules.Count; h++)
+                {
+                    var hr = _highlightedRules[h];
+                    if (hr == null || hr.targetPhysBone == null) continue;
+                    highlightedSet.Add(hr);
+                    if (hr.assignedColliderIds != null)
+                    {
+                        for (int k = 0; k < hr.assignedColliderIds.Count; k++)
+                        {
+                            highlightLinkedCols.Add(hr.assignedColliderIds[k]);
+                        }
+                    }
+                }
+                if (highlightedSet.Count == 0) hasHighlight = false;
+            }
+
             // 1. コライダーと選択中コライダーの操作ハンドルを描画
             if (guard.showColliderGizmos && guard.colliderSpecs != null)
             {
@@ -58,6 +155,29 @@ namespace PenetrationPrevention.Editor
                         filterIds = new HashSet<string>(selRule.assignedColliderIds);
                     }
                 }
+                else if (guard.physBoneRules != null)
+                {
+                    // If the user selected specific PhysBones, highlight only colliders actually used by them
+                    bool anyRuleEnabled = false;
+                    var usedByEnabled = new HashSet<string>();
+                    for (int r = 0; r < guard.physBoneRules.Count; r++)
+                    {
+                        var rule = guard.physBoneRules[r];
+                        if (rule == null || !rule.enabled || rule.targetPhysBone == null) continue;
+                        anyRuleEnabled = true;
+                        if (rule.assignedColliderIds != null)
+                        {
+                            for (int k = 0; k < rule.assignedColliderIds.Count; k++)
+                            {
+                                usedByEnabled.Add(rule.assignedColliderIds[k]);
+                            }
+                        }
+                    }
+                    if (anyRuleEnabled)
+                    {
+                        filterIds = usedByEnabled;
+                    }
+                }
 
                 for (int i = 0; i < guard.colliderSpecs.Count; i++)
                 {
@@ -65,15 +185,23 @@ namespace PenetrationPrevention.Editor
                     if (spec == null || spec.rootTransform == null) continue;
                     bool isSelected = i == guard.selectedColliderIndex;
 
-                    if (filterIds != null && !isSelected && !filterIds.Contains(spec.id)) continue;
-                    if (!spec.enabled && !isSelected) continue;
+                    bool isHostActive = spec.toggleHostObject == null || spec.toggleHostObject.activeInHierarchy;
+                    bool isLinkedToHighlight = highlightLinkedCols != null && highlightLinkedCols.Contains(spec.id);
+                    if (filterIds != null && !isSelected && !isLinkedToHighlight && !filterIds.Contains(spec.id)) continue;
+                    if ((!spec.enabled || !isHostActive) && !isSelected) continue;
 
                     var shape = WorldColliderShape.FromSpec(spec, guard.settings.globalPadding);
-                    Color col = !spec.enabled ? ColorDisabledCollider :
+                    Color col = (!spec.enabled || !isHostActive) ? ColorDisabledCollider :
                                 isSelected ? ColorSelectedCollider :
-                                spec.manualOverride ? ColorManualCollider : ColorAutoCollider;
+                                spec.manualOverride ? ColorManualCollider :
+                                spec.toggleHostObject != null ? ColorOutfitCollider : ColorAutoCollider;
 
-                    DrawColliderShape(shape, col, isSelected ? 2.2f : 1.2f);
+                    if (hasHighlight && !isLinkedToHighlight)
+                    {
+                        col.a *= 0.25f;
+                    }
+
+                    DrawColliderShape(shape, col, isSelected ? 2.2f : (isLinkedToHighlight ? 1.8f : 1.2f));
 
                     if (isSelected && !PenetrationSimulator.IsPreviewActive)
                     {
@@ -89,11 +217,18 @@ namespace PenetrationPrevention.Editor
                 {
                     var rule = guard.physBoneRules[i];
                     if (rule == null || rule.targetPhysBone == null) continue;
+                    if (hasHighlight && highlightedSet.Contains(rule)) continue; // Drawn prominently in step 2.5
                     bool isSelected = i == guard.selectedRuleIndex;
                     if (!rule.enabled && !isSelected) continue;
 
-                    DrawPhysBoneRuleGizmo(rule, isSelected);
+                    DrawPhysBoneRuleGizmo(rule, isSelected, hasHighlight ? 0.25f : 1f);
                 }
+            }
+
+            // 2.5 ホバー／ホールド中の PhysBone（単体または親グループ一括）を最前面透過で鮮明ハイライト！
+            if (hasHighlight)
+            {
+                DrawHighlightedPhysBones(guard, _highlightedRules);
             }
 
             // 3. 貫通スキャンの検出箇所を描画
@@ -217,7 +352,7 @@ namespace PenetrationPrevention.Editor
             Handles.DrawWireArc(p0, right, fwd, 180f, rVal, thickness);
         }
 
-        private static void DrawPhysBoneRuleGizmo(PhysBoneGuardRule rule, bool isSelected)
+        private static void DrawPhysBoneRuleGizmo(PhysBoneGuardRule rule, bool isSelected, float alphaScale = 1f)
         {
             var pb = rule.targetPhysBone;
             var chain = PhysBoneAnalyzer.ExtractPhysBoneChain(pb);
@@ -227,7 +362,9 @@ namespace PenetrationPrevention.Editor
             float baseR = (rule.overrideRadius ? rule.computedRadius : pb.radius) * rootScale;
             AnimationCurve curve = rule.overrideRadius ? rule.computedRadiusCurve : pb.radiusCurve;
 
-            Handles.color = isSelected ? ColorPhysBoneSelected : ColorPhysBone;
+            Color c = isSelected ? ColorPhysBoneSelected : ColorPhysBone;
+            c.a *= alphaScale;
+            Handles.color = c;
             foreach (var seg in chain.Segments)
             {
                 Handles.DrawLine(seg.WorldStart, seg.WorldEnd, isSelected ? 2.0f : 1.0f);
@@ -242,6 +379,190 @@ namespace PenetrationPrevention.Editor
                         Handles.DrawWireDisc((seg.WorldStart + seg.WorldEnd) * 0.5f, normal, segR);
                     }
                 }
+            }
+        }
+
+        private static void DrawHighlightedPhysBones(PhysBonePenetrationGuard guard, List<PhysBoneGuardRule> rules)
+        {
+            if (rules == null || rules.Count == 0) return;
+
+            int sig = 17;
+            var chains = new List<(PhysBoneGuardRule rule, PhysBoneChainData chain)>(rules.Count);
+            for (int i = 0; i < rules.Count; i++)
+            {
+                var r = rules[i];
+                if (r == null || r.targetPhysBone == null) continue;
+                var ch = PhysBoneAnalyzer.ExtractPhysBoneChain(r.targetPhysBone);
+                if (ch.Root == null) continue;
+                chains.Add((r, ch));
+                sig = sig * 31 + r.targetPhysBone.GetInstanceID();
+            }
+            if (chains.Count == 0) return;
+
+            if (_cachedHighlightSignature != sig || EditorApplication.timeSinceStartup - _cachedHighlightTime > 0.35)
+            {
+                RebuildHighlightMeshCache(guard.GetAvatarRoot(), chains, sig);
+            }
+
+            var prevZTest = Handles.zTest;
+            try
+            {
+                Handles.zTest = CompareFunction.Always;
+
+                // 1. Highlighted mesh surface vertices weighted to these PhysBone(s)
+                if (_cachedHighlightMeshPts.Count > 0)
+                {
+                    Handles.color = ColorHighlightMeshDot;
+                    Camera cam = SceneView.currentDrawingSceneView != null
+                        ? SceneView.currentDrawingSceneView.camera
+                        : Camera.current;
+                    Vector3 camFwd = cam != null ? cam.transform.forward : Vector3.forward;
+
+                    for (int i = 0; i < _cachedHighlightMeshPts.Count; i++)
+                    {
+                        Vector3 pt = _cachedHighlightMeshPts[i];
+                        float dotR = HandleUtility.GetHandleSize(pt) * 0.012f;
+                        Handles.DrawSolidDisc(pt, camFwd, dotR);
+                    }
+                }
+
+                bool singleMode = chains.Count == 1;
+                var tagStyle = new GUIStyle(EditorStyles.helpBox)
+                {
+                    fontSize = 11,
+                    fontStyle = FontStyle.Bold,
+                    alignment = TextAnchor.MiddleCenter,
+                    normal = { textColor = new Color(1f, 0.94f, 0.72f) }
+                };
+
+                for (int cIdx = 0; cIdx < chains.Count; cIdx++)
+                {
+                    var (rule, chain) = chains[cIdx];
+                    var pb = rule.targetPhysBone;
+
+                    float rootScale = WorldColliderShape.GetUniformScale(chain.Root);
+                    float baseR = (rule.overrideRadius ? rule.computedRadius : pb.radius) * rootScale;
+                    AnimationCurve curve = rule.overrideRadius ? rule.computedRadiusCurve : pb.radiusCurve;
+
+                    for (int i = 0; i < chain.Segments.Count; i++)
+                    {
+                        var seg = chain.Segments[i];
+                        Handles.color = ColorHighlightBone;
+                        Handles.DrawLine(seg.WorldStart, seg.WorldEnd, singleMode ? 3.6f : 2.6f);
+
+                        float jointSize = HandleUtility.GetHandleSize(seg.WorldEnd) * (singleMode ? 0.032f : 0.022f);
+                        Handles.SphereHandleCap(0, seg.WorldEnd, Quaternion.identity, jointSize, EventType.Repaint);
+
+                        if (singleMode)
+                        {
+                            float segR = baseR * (curve != null && curve.length > 0 ? Mathf.Clamp01(curve.Evaluate(seg.DepthT)) : 1f);
+                            if (segR > 0.002f)
+                            {
+                                Handles.color = ColorHighlightRadius;
+                                Vector3 dir = seg.WorldEnd - seg.WorldStart;
+                                Vector3 normal = dir.sqrMagnitude > 1e-6f ? dir.normalized : Vector3.up;
+                                Handles.DrawWireDisc(seg.WorldEnd, normal, segR, 1.8f);
+                                Handles.DrawWireDisc((seg.WorldStart + seg.WorldEnd) * 0.5f, normal, segR, 1.2f);
+                            }
+                        }
+                    }
+
+                    Handles.color = ColorHighlightRoot;
+                    var attachPts = PhysBoneAnalyzer.GetAttachmentWorldPositions(chain);
+                    for (int i = 0; i < attachPts.Count; i++)
+                    {
+                        float rootMarker = HandleUtility.GetHandleSize(attachPts[i]) * (singleMode ? 0.055f : 0.040f);
+                        Handles.SphereHandleCap(0, attachPts[i], Quaternion.identity, rootMarker, EventType.Repaint);
+                    }
+
+                    if (singleMode)
+                    {
+                        Vector3 labelPos = chain.Root.position + Vector3.up * 0.035f;
+                        string catJa = GuardLabelsJa.CategoryName(rule.detectedCategory);
+                        string stateJa = rule.enabled ? "選択中" : "未選択";
+                        Handles.Label(labelPos, $"{pb.name} [{catJa}]（{stateJa}）", tagStyle);
+                    }
+                }
+            }
+            finally
+            {
+                Handles.zTest = prevZTest;
+            }
+        }
+
+        private static void RebuildHighlightMeshCache(
+            Transform avatarRoot,
+            List<(PhysBoneGuardRule rule, PhysBoneChainData chain)> chains,
+            int signature)
+        {
+            _cachedHighlightSignature = signature;
+            _cachedHighlightTime = EditorApplication.timeSinceStartup;
+            _cachedHighlightMeshPts.Clear();
+            if (avatarRoot == null || chains == null || chains.Count == 0) return;
+
+            var targetSet = new HashSet<Transform>();
+            for (int i = 0; i < chains.Count; i++)
+            {
+                var list = chains[i].chain.AllTransforms;
+                for (int j = 0; j < list.Count; j++) targetSet.Add(list[j]);
+            }
+            if (targetSet.Count == 0) return;
+
+            var smrs = avatarRoot.GetComponentsInChildren<SkinnedMeshRenderer>(true);
+            var rawPts = new List<Vector3>(512);
+            var tempMesh = new Mesh { name = "PPGuard_HighlightBake" };
+
+            try
+            {
+                foreach (var smr in smrs)
+                {
+                    if (smr == null || smr.sharedMesh == null || !smr.gameObject.activeInHierarchy) continue;
+                    var bones = smr.bones;
+                    if (bones == null || bones.Length == 0) continue;
+
+                    bool anyMatch = false;
+                    var isTarget = new bool[bones.Length];
+                    for (int b = 0; b < bones.Length; b++)
+                    {
+                        if (bones[b] != null && targetSet.Contains(bones[b]))
+                        {
+                            isTarget[b] = true;
+                            anyMatch = true;
+                        }
+                    }
+                    if (!anyMatch) continue;
+
+                    var weights = smr.sharedMesh.boneWeights;
+                    if (weights == null || weights.Length == 0) continue;
+
+                    var worldVerts = ColliderGeometryUtil.BakeWorldVertices(smr, tempMesh);
+                    int count = Mathf.Min(worldVerts.Length, weights.Length);
+                    for (int v = 0; v < count; v++)
+                    {
+                        BoneWeight bw = weights[v];
+                        float w = 0f;
+                        if (bw.boneIndex0 >= 0 && bw.boneIndex0 < bones.Length && isTarget[bw.boneIndex0]) w += bw.weight0;
+                        if (bw.boneIndex1 >= 0 && bw.boneIndex1 < bones.Length && isTarget[bw.boneIndex1]) w += bw.weight1;
+                        if (bw.boneIndex2 >= 0 && bw.boneIndex2 < bones.Length && isTarget[bw.boneIndex2]) w += bw.weight2;
+                        if (bw.boneIndex3 >= 0 && bw.boneIndex3 < bones.Length && isTarget[bw.boneIndex3]) w += bw.weight3;
+                        if (w >= 0.25f)
+                        {
+                            rawPts.Add(worldVerts[v]);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(tempMesh);
+            }
+
+            if (rawPts.Count == 0) return;
+            int maxPts = chains.Count == 1 ? 320 : 420;
+            int step = Mathf.Max(1, rawPts.Count / maxPts);
+            for (int i = 0; i < rawPts.Count; i += step)
+            {
+                _cachedHighlightMeshPts.Add(rawPts[i]);
             }
         }
 

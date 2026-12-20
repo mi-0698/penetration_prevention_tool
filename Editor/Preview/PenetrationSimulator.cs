@@ -247,8 +247,8 @@ namespace PenetrationPrevention.Editor
         }
 
         /// <summary>
-        /// Applies rig-independent Humanoid poses using Avatar-space axes (Right/Up/Forward),
-        /// so poses bend cleanly regardless of Blender/FBX bone roll differences.
+        /// Applies rig-independent Humanoid poses using target world directions (AimBoneToward),
+        /// so legs, arms, elbows, wrists, and fingers bend naturally regardless of bone roll axes.
         /// </summary>
         private static void ApplyHumanoidTestPose(
             PhysBonePenetrationGuard guard,
@@ -269,15 +269,25 @@ namespace PenetrationPrevention.Editor
 
             Transform lUpLeg = anim.GetBoneTransform(HumanBodyBones.LeftUpperLeg);
             Transform lLoLeg = anim.GetBoneTransform(HumanBodyBones.LeftLowerLeg);
+            Transform lFoot = anim.GetBoneTransform(HumanBodyBones.LeftFoot);
+            Transform lToes = anim.GetBoneTransform(HumanBodyBones.LeftToes);
+
             Transform rUpLeg = anim.GetBoneTransform(HumanBodyBones.RightUpperLeg);
             Transform rLoLeg = anim.GetBoneTransform(HumanBodyBones.RightLowerLeg);
+            Transform rFoot = anim.GetBoneTransform(HumanBodyBones.RightFoot);
+            Transform rToes = anim.GetBoneTransform(HumanBodyBones.RightToes);
 
+            Transform lShoulder = anim.GetBoneTransform(HumanBodyBones.LeftShoulder);
             Transform lUpArm = anim.GetBoneTransform(HumanBodyBones.LeftUpperArm);
             Transform lLoArm = anim.GetBoneTransform(HumanBodyBones.LeftLowerArm);
+            Transform lHand = anim.GetBoneTransform(HumanBodyBones.LeftHand);
+
+            Transform rShoulder = anim.GetBoneTransform(HumanBodyBones.RightShoulder);
             Transform rUpArm = anim.GetBoneTransform(HumanBodyBones.RightUpperArm);
             Transform rLoArm = anim.GetBoneTransform(HumanBodyBones.RightLowerArm);
+            Transform rHand = anim.GetBoneTransform(HumanBodyBones.RightHand);
 
-            // Compute canonical Avatar basis in world space
+            // Compute canonical Avatar basis (Up, Right = LeftLeg->RightLeg, Forward)
             Vector3 up = avatarRoot.up.normalized;
             Vector3 right = avatarRoot.right.normalized;
             if (lUpLeg != null && rUpLeg != null && (rUpLeg.position - lUpLeg.position).sqrMagnitude > 1e-5f)
@@ -286,13 +296,36 @@ namespace PenetrationPrevention.Editor
                 lr -= up * Vector3.Dot(lr, up);
                 if (lr.sqrMagnitude > 1e-5f) right = lr.normalized;
             }
+            else if (lUpArm != null && rUpArm != null && (rUpArm.position - lUpArm.position).sqrMagnitude > 1e-5f)
+            {
+                Vector3 lr = rUpArm.position - lUpArm.position;
+                lr -= up * Vector3.Dot(lr, up);
+                if (lr.sqrMagnitude > 1e-5f) right = lr.normalized;
+            }
+
             Vector3 forward = Vector3.Cross(right, up).normalized;
-            // Ensure forward matches avatarRoot.forward direction
-            if (Vector3.Dot(forward, avatarRoot.forward) < 0f)
+            // Verify forward against Foot->Toes (most reliable indicator of avatar facing direction)
+            Vector3 refFwd = avatarRoot.forward;
+            if (lFoot != null && lToes != null && (lToes.position - lFoot.position).sqrMagnitude > 1e-5f)
+            {
+                refFwd = lToes.position - lFoot.position;
+            }
+            else if (rFoot != null && rToes != null && (rToes.position - rFoot.position).sqrMagnitude > 1e-5f)
+            {
+                refFwd = rToes.position - rFoot.position;
+            }
+            refFwd -= up * Vector3.Dot(refFwd, up);
+            if (refFwd.sqrMagnitude > 1e-5f && Vector3.Dot(forward, refFwd) < 0f)
             {
                 forward = -forward;
-                right = -right;
             }
+
+            // Pitch axis: rotating by +angle around pitchRight pitches upper body FORWARD (up -> forward)
+            Vector3 pitchRight = Vector3.Cross(up, forward).normalized;
+            if (pitchRight.sqrMagnitude < 1e-5f) pitchRight = right;
+
+            Vector3 lSide = -right;
+            Vector3 rSide = right;
 
             float legLen = 0.35f;
             if (lUpLeg != null && lLoLeg != null)
@@ -302,69 +335,190 @@ namespace PenetrationPrevention.Editor
 
             switch (pose)
             {
+                case TestPosePreset.Stand:
+                    // Natural relaxed standing pose (arms lowered smoothly, elbows & fingers softly bent)
+                    AimShoulderDown(lShoulder, lUpArm, lSide, up, 0.14f, blend);
+                    AimShoulderDown(rShoulder, rUpArm, rSide, up, 0.14f, blend);
+                    AimBoneToward(lUpArm, lLoArm, -up * 0.94f + lSide * 0.25f + forward * 0.08f, blend);
+                    AimBoneToward(lLoArm, lHand, -up * 0.90f + lSide * 0.15f + forward * 0.30f, blend);
+                    AimBoneToward(rUpArm, rLoArm, -up * 0.94f + rSide * 0.25f + forward * 0.08f, blend);
+                    AimBoneToward(rLoArm, rHand, -up * 0.90f + rSide * 0.15f + forward * 0.30f, blend);
+                    RelaxHandAndFingers(anim, true, -up * 0.92f + forward * 0.24f, rSide, 22f, blend);
+                    RelaxHandAndFingers(anim, false, -up * 0.92f + forward * 0.24f, lSide, 22f, blend);
+                    break;
+
                 case TestPosePreset.Sit:
                     if (hips != null) hips.position -= up * (legLen * 0.85f * blend);
-                    RotateWorldAxis(spine, right, 8f * blend);
-                    RotateWorldAxis(lUpLeg, right, -85f * blend);
-                    RotateWorldAxis(lUpLeg, forward, 6f * blend);
-                    RotateWorldAxis(lLoLeg, right, 85f * blend);
-                    RotateWorldAxis(rUpLeg, right, -85f * blend);
-                    RotateWorldAxis(rUpLeg, forward, -6f * blend);
-                    RotateWorldAxis(rLoLeg, right, 85f * blend);
-                    RotateWorldAxis(lUpArm, forward, -35f * blend);
-                    RotateWorldAxis(rUpArm, forward, 35f * blend);
+                    RotateWorldAxis(spine, pitchRight, 8f * blend);
+                    AimBoneToward(lUpLeg, lLoLeg, forward * 0.96f + lSide * 0.12f - up * 0.08f, blend);
+                    AimBoneToward(lLoLeg, lFoot, -up * 0.98f + forward * 0.08f, blend);
+                    AimBoneToward(rUpLeg, rLoLeg, forward * 0.96f + rSide * 0.12f - up * 0.08f, blend);
+                    AimBoneToward(rLoLeg, rFoot, -up * 0.98f + forward * 0.08f, blend);
+
+                    // Arms lowered with hands resting naturally above thighs/knees
+                    AimShoulderDown(lShoulder, lUpArm, lSide, up, 0.15f, blend);
+                    AimShoulderDown(rShoulder, rUpArm, rSide, up, 0.15f, blend);
+                    AimBoneToward(lUpArm, lLoArm, -up * 0.85f + forward * 0.42f + lSide * 0.20f, blend);
+                    AimBoneToward(lLoArm, lHand, forward * 0.86f - up * 0.38f + rSide * 0.24f, blend);
+                    AimBoneToward(rUpArm, rLoArm, -up * 0.85f + forward * 0.42f + rSide * 0.20f, blend);
+                    AimBoneToward(rLoArm, rHand, forward * 0.86f - up * 0.38f + lSide * 0.24f, blend);
+                    RelaxHandAndFingers(anim, true, forward * 0.88f - up * 0.35f, -up, 26f, blend);
+                    RelaxHandAndFingers(anim, false, forward * 0.88f - up * 0.35f, -up, 26f, blend);
                     break;
 
                 case TestPosePreset.Crouch:
                     if (hips != null) hips.position -= up * (legLen * 1.15f * blend);
-                    RotateWorldAxis(spine, right, 16f * blend);
-                    RotateWorldAxis(chest, right, 12f * blend);
-                    RotateWorldAxis(head, right, -16f * blend);
-                    RotateWorldAxis(lUpLeg, right, -108f * blend);
-                    RotateWorldAxis(lUpLeg, forward, 10f * blend);
-                    RotateWorldAxis(lLoLeg, right, 122f * blend);
-                    RotateWorldAxis(rUpLeg, right, -108f * blend);
-                    RotateWorldAxis(rUpLeg, forward, -10f * blend);
-                    RotateWorldAxis(rLoLeg, right, 122f * blend);
-                    RotateWorldAxis(lUpArm, forward, -42f * blend);
-                    RotateWorldAxis(rUpArm, forward, 42f * blend);
+                    RotateWorldAxis(spine, pitchRight, 16f * blend);
+                    RotateWorldAxis(chest, pitchRight, 12f * blend);
+                    RotateWorldAxis(head, pitchRight, -16f * blend);
+                    AimBoneToward(lUpLeg, lLoLeg, forward * 0.88f + up * 0.32f + lSide * 0.20f, blend);
+                    AimBoneToward(lLoLeg, lFoot, -up * 0.78f - forward * 0.60f, blend);
+                    AimBoneToward(rUpLeg, rLoLeg, forward * 0.88f + up * 0.32f + rSide * 0.20f, blend);
+                    AimBoneToward(rLoLeg, rFoot, -up * 0.78f - forward * 0.60f, blend);
+
+                    AimShoulderDown(lShoulder, lUpArm, lSide, up, 0.16f, blend);
+                    AimShoulderDown(rShoulder, rUpArm, rSide, up, 0.16f, blend);
+                    AimBoneToward(lUpArm, lLoArm, -up * 0.74f + forward * 0.60f + lSide * 0.18f, blend);
+                    AimBoneToward(lLoArm, lHand, forward * 0.64f - up * 0.64f + rSide * 0.25f, blend);
+                    AimBoneToward(rUpArm, rLoArm, -up * 0.74f + forward * 0.60f + rSide * 0.18f, blend);
+                    AimBoneToward(rLoArm, rHand, forward * 0.64f - up * 0.64f + lSide * 0.25f, blend);
+                    RelaxHandAndFingers(anim, true, forward * 0.60f - up * 0.72f, rSide, 30f, blend);
+                    RelaxHandAndFingers(anim, false, forward * 0.60f - up * 0.72f, lSide, 30f, blend);
                     break;
 
                 case TestPosePreset.LeanForward:
-                    RotateWorldAxis(spine, right, 22f * blend);
-                    RotateWorldAxis(chest, right, 24f * blend);
-                    if (upperChest != null) RotateWorldAxis(upperChest, right, 10f * blend);
-                    RotateWorldAxis(head, right, -18f * blend);
-                    RotateWorldAxis(lUpArm, forward, -45f * blend);
-                    RotateWorldAxis(rUpArm, forward, 45f * blend);
+                    RotateWorldAxis(spine, pitchRight, 22f * blend);
+                    RotateWorldAxis(chest, pitchRight, 24f * blend);
+                    if (upperChest != null) RotateWorldAxis(upperChest, pitchRight, 10f * blend);
+                    RotateWorldAxis(head, pitchRight, -18f * blend);
+
+                    AimShoulderDown(lShoulder, lUpArm, lSide, up, 0.12f, blend);
+                    AimShoulderDown(rShoulder, rUpArm, rSide, up, 0.12f, blend);
+                    AimBoneToward(lUpArm, lLoArm, -up * 0.96f + lSide * 0.14f + forward * 0.16f, blend);
+                    AimBoneToward(lLoArm, lHand, -up * 0.94f + forward * 0.28f + lSide * 0.08f, blend);
+                    AimBoneToward(rUpArm, rLoArm, -up * 0.96f + rSide * 0.14f + forward * 0.16f, blend);
+                    AimBoneToward(rLoArm, rHand, -up * 0.94f + forward * 0.28f + rSide * 0.08f, blend);
+                    RelaxHandAndFingers(anim, true, -up * 0.95f + forward * 0.20f, rSide, 22f, blend);
+                    RelaxHandAndFingers(anim, false, -up * 0.95f + forward * 0.20f, lSide, 22f, blend);
                     break;
 
                 case TestPosePreset.LeanBack:
-                    RotateWorldAxis(spine, right, -14f * blend);
-                    RotateWorldAxis(chest, right, -18f * blend);
-                    if (upperChest != null) RotateWorldAxis(upperChest, right, -8f * blend);
-                    RotateWorldAxis(head, right, 14f * blend);
+                    RotateWorldAxis(spine, pitchRight, -14f * blend);
+                    RotateWorldAxis(chest, pitchRight, -18f * blend);
+                    if (upperChest != null) RotateWorldAxis(upperChest, pitchRight, -8f * blend);
+                    RotateWorldAxis(head, pitchRight, 14f * blend);
+
+                    AimShoulderDown(lShoulder, lUpArm, lSide, up, 0.12f, blend);
+                    AimShoulderDown(rShoulder, rUpArm, rSide, up, 0.12f, blend);
+                    AimBoneToward(lUpArm, lLoArm, -up * 0.90f + lSide * 0.26f - forward * 0.22f, blend);
+                    AimBoneToward(lLoArm, lHand, -up * 0.88f + lSide * 0.20f + forward * 0.18f, blend);
+                    AimBoneToward(rUpArm, rLoArm, -up * 0.90f + rSide * 0.26f - forward * 0.22f, blend);
+                    AimBoneToward(rLoArm, rHand, -up * 0.88f + rSide * 0.20f + forward * 0.18f, blend);
+                    RelaxHandAndFingers(anim, true, -up * 0.92f + forward * 0.12f, rSide, 22f, blend);
+                    RelaxHandAndFingers(anim, false, -up * 0.92f + forward * 0.12f, lSide, 22f, blend);
                     break;
 
                 case TestPosePreset.ArmsUp:
-                    RotateWorldAxis(lUpArm, forward, 105f * blend);
-                    RotateWorldAxis(lLoArm, forward, 20f * blend);
-                    RotateWorldAxis(rUpArm, forward, -105f * blend);
-                    RotateWorldAxis(rLoArm, forward, -20f * blend);
+                    AimBoneToward(lUpArm, lLoArm, up * 0.86f + lSide * 0.44f + forward * 0.14f, blend);
+                    AimBoneToward(lLoArm, lHand, up * 0.94f + lSide * 0.14f + forward * 0.24f, blend);
+                    AimBoneToward(rUpArm, rLoArm, up * 0.86f + rSide * 0.44f + forward * 0.14f, blend);
+                    AimBoneToward(rLoArm, rHand, up * 0.94f + rSide * 0.14f + forward * 0.24f, blend);
+                    RelaxHandAndFingers(anim, true, up * 0.94f + forward * 0.20f, rSide, 20f, blend);
+                    RelaxHandAndFingers(anim, false, up * 0.94f + forward * 0.20f, lSide, 20f, blend);
                     break;
 
                 case TestPosePreset.Stride:
-                    RotateWorldAxis(spine, right, 6f * blend);
-                    RotateWorldAxis(lUpLeg, right, -42f * blend);
-                    RotateWorldAxis(lLoLeg, right, 22f * blend);
-                    RotateWorldAxis(rUpLeg, right, 32f * blend);
-                    RotateWorldAxis(rLoLeg, right, 36f * blend);
-                    RotateWorldAxis(lUpArm, forward, -50f * blend);
-                    RotateWorldAxis(lUpArm, right, 20f * blend);
-                    RotateWorldAxis(rUpArm, forward, 50f * blend);
-                    RotateWorldAxis(rUpArm, right, -25f * blend);
+                    RotateWorldAxis(spine, pitchRight, 6f * blend);
+                    AimBoneToward(lUpLeg, lLoLeg, -up * 0.74f + forward * 0.64f + lSide * 0.06f, blend);
+                    AimBoneToward(lLoLeg, lFoot, -up * 0.92f + forward * 0.34f, blend);
+                    AimBoneToward(rUpLeg, rLoLeg, -up * 0.84f - forward * 0.50f + rSide * 0.06f, blend);
+                    AimBoneToward(rLoLeg, rFoot, -up * 0.68f - forward * 0.72f, blend);
+
+                    // Natural walking arm swing (opposite to legs)
+                    AimShoulderDown(lShoulder, lUpArm, lSide, up, 0.14f, blend);
+                    AimShoulderDown(rShoulder, rUpArm, rSide, up, 0.14f, blend);
+                    AimBoneToward(lUpArm, lLoArm, -up * 0.88f - forward * 0.34f + lSide * 0.20f, blend);
+                    AimBoneToward(lLoArm, lHand, -up * 0.90f - forward * 0.05f + lSide * 0.14f, blend);
+                    AimBoneToward(rUpArm, rLoArm, -up * 0.84f + forward * 0.44f + rSide * 0.20f, blend);
+                    AimBoneToward(rLoArm, rHand, -up * 0.58f + forward * 0.78f + lSide * 0.12f, blend);
+                    RelaxHandAndFingers(anim, true, -up * 0.92f + forward * 0.08f, rSide, 25f, blend);
+                    RelaxHandAndFingers(anim, false, -up * 0.50f + forward * 0.84f, lSide, 28f, blend);
                     break;
             }
+        }
+
+        private static void AimShoulderDown(Transform shoulder, Transform upperArm, Vector3 sideDir, Vector3 upDir, float dropFactor, float blend)
+        {
+            if (shoulder == null || upperArm == null) return;
+            AimBoneToward(shoulder, upperArm, (sideDir - upDir * dropFactor).normalized, blend);
+        }
+
+        private static void AimBoneToward(Transform bone, Transform child, Vector3 targetWorldDir, float blend)
+        {
+            if (bone == null || child == null || blend <= 1e-4f) return;
+            Vector3 cur = child.position - bone.position;
+            if (cur.sqrMagnitude < 1e-6f || targetWorldDir.sqrMagnitude < 1e-6f) return;
+            Quaternion delta = Quaternion.FromToRotation(cur.normalized, targetWorldDir.normalized);
+            bone.rotation = Quaternion.Slerp(Quaternion.identity, delta, Mathf.Clamp01(blend)) * bone.rotation;
+        }
+
+        private static void RelaxHandAndFingers(
+            Animator anim,
+            bool isLeft,
+            Vector3 handTargetDir,
+            Vector3 palmInwardDir,
+            float curlDeg,
+            float blend)
+        {
+            if (anim == null || blend <= 1e-4f) return;
+
+            Transform hand = anim.GetBoneTransform(isLeft ? HumanBodyBones.LeftHand : HumanBodyBones.RightHand);
+            Transform midProx = anim.GetBoneTransform(isLeft ? HumanBodyBones.LeftMiddleProximal : HumanBodyBones.RightMiddleProximal);
+            if (hand != null && midProx != null)
+            {
+                AimBoneToward(hand, midProx, handTargetDir, blend * 0.7f);
+            }
+
+            // Gently curl proximal and intermediate finger joints inward toward the palm so hands don't stay rigid T-pose
+            var fingers = isLeft
+                ? new[]
+                {
+                    (HumanBodyBones.LeftIndexProximal, HumanBodyBones.LeftIndexIntermediate, HumanBodyBones.LeftIndexDistal),
+                    (HumanBodyBones.LeftMiddleProximal, HumanBodyBones.LeftMiddleIntermediate, HumanBodyBones.LeftMiddleDistal),
+                    (HumanBodyBones.LeftRingProximal, HumanBodyBones.LeftRingIntermediate, HumanBodyBones.LeftRingDistal),
+                    (HumanBodyBones.LeftLittleProximal, HumanBodyBones.LeftLittleIntermediate, HumanBodyBones.LeftLittleDistal),
+                }
+                : new[]
+                {
+                    (HumanBodyBones.RightIndexProximal, HumanBodyBones.RightIndexIntermediate, HumanBodyBones.RightIndexDistal),
+                    (HumanBodyBones.RightMiddleProximal, HumanBodyBones.RightMiddleIntermediate, HumanBodyBones.RightMiddleDistal),
+                    (HumanBodyBones.RightRingProximal, HumanBodyBones.RightRingIntermediate, HumanBodyBones.RightRingDistal),
+                    (HumanBodyBones.RightLittleProximal, HumanBodyBones.RightLittleIntermediate, HumanBodyBones.RightLittleDistal),
+                };
+
+            Vector3 palmDir = palmInwardDir.sqrMagnitude > 1e-5f ? palmInwardDir.normalized : Vector3.down;
+            for (int i = 0; i < fingers.Length; i++)
+            {
+                Transform prox = anim.GetBoneTransform(fingers[i].Item1);
+                Transform inter = anim.GetBoneTransform(fingers[i].Item2);
+                Transform dist = anim.GetBoneTransform(fingers[i].Item3);
+                float fingerFactor = 1f + i * 0.14f; // Little finger curls slightly more for natural look
+
+                CurlFingerJoint(prox, inter, palmDir, curlDeg * fingerFactor, blend);
+                CurlFingerJoint(inter, dist, palmDir, curlDeg * 1.15f * fingerFactor, blend);
+            }
+        }
+
+        private static void CurlFingerJoint(Transform joint, Transform nextJoint, Vector3 palmDir, float angleDeg, float blend)
+        {
+            if (joint == null || nextJoint == null) return;
+            Vector3 segDir = nextJoint.position - joint.position;
+            if (segDir.sqrMagnitude < 1e-6f) return;
+            segDir.Normalize();
+            Vector3 bendAxis = Vector3.Cross(segDir, palmDir);
+            if (bendAxis.sqrMagnitude < 1e-5f) return;
+            Quaternion rot = Quaternion.AngleAxis(angleDeg * Mathf.Clamp01(blend), bendAxis.normalized);
+            joint.rotation = rot * joint.rotation;
         }
 
         private static void RotateWorldAxis(Transform bone, Vector3 worldAxis, float angleDeg)
@@ -395,11 +549,12 @@ namespace PenetrationPrevention.Editor
                 }
             }
 
-            // Build world-space colliders in the CURRENT test pose
+            // Build world-space colliders in the CURRENT test pose (skipping toggled-OFF outfit colliders!)
             var guardColliderMap = new Dictionary<string, WorldColliderShape>();
             foreach (var spec in guard.colliderSpecs)
             {
                 if (spec == null || !spec.enabled || spec.rootTransform == null) continue;
+                if (spec.toggleHostObject != null && !spec.toggleHostObject.activeInHierarchy) continue;
                 guardColliderMap[spec.id] = WorldColliderShape.FromSpec(spec, guard.settings.globalPadding);
             }
 
@@ -544,6 +699,7 @@ namespace PenetrationPrevention.Editor
             foreach (var spec in guard.colliderSpecs)
             {
                 if (spec == null || !spec.enabled || spec.rootTransform == null) continue;
+                if (spec.toggleHostObject != null && !spec.toggleHostObject.activeInHierarchy) continue;
                 worldColliders.Add((spec, WorldColliderShape.FromSpec(spec, guard.settings.globalPadding)));
             }
             if (worldColliders.Count == 0) return;
@@ -564,14 +720,12 @@ namespace PenetrationPrevention.Editor
             foreach (var pb in allPbs)
             {
                 if (pb == null || !pb.enabled) continue;
+                ruleByPb.TryGetValue(pb, out var rule);
+                // Only scan PhysBones that the user has selected to edit
+                if (rule == null || !rule.enabled) continue;
+
                 var chain = PhysBoneAnalyzer.ExtractPhysBoneChain(pb, allRoots);
                 if (chain.Segments.Count == 0) continue;
-
-                ruleByPb.TryGetValue(pb, out var rule);
-                if (rule != null && rule.detectedCategory == PhysBoneCategory.Breast && !rule.autoAssignColliders)
-                {
-                    continue;
-                }
 
                 var ownBones = new HashSet<Transform>(chain.AllTransforms);
                 var assignedIds = new HashSet<string>(rule?.assignedColliderIds ?? new List<string>());

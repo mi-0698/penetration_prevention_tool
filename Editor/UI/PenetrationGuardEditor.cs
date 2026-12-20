@@ -29,11 +29,6 @@ namespace PenetrationPrevention.Editor
                 // ステータス概要
                 EditorGUILayout.BeginVertical(EditorStyles.helpBox);
                 EditorGUILayout.LabelField("PhysBone 貫通ガード（NDMF 非破壊）", EditorStyles.boldLabel);
-                int enabledCols = 0;
-                foreach (var c in guard.colliderSpecs)
-                {
-                    if (c != null && c.enabled && c.rootTransform != null) enabledCols++;
-                }
                 int enabledRules = 0;
                 foreach (var r in guard.physBoneRules)
                 {
@@ -41,10 +36,10 @@ namespace PenetrationPrevention.Editor
                 }
 
                 EditorGUILayout.LabelField(
-                    $"コライダー: {enabledCols} 個　|　対象 PhysBone: {enabledRules} 個　|　PC ランク予測: {_cachedPerf.OverallDynamicsRank}",
+                    $"選択 PhysBone: {enabledRules} / {guard.physBoneRules.Count} 個　|　使用コライダー: {_cachedPerf.GeneratedColliders} 個　|　PC ランク予測: {_cachedPerf.OverallDynamicsRank}",
                     EditorStyles.wordWrappedMiniLabel);
                 EditorGUILayout.LabelField(
-                    "Limit（角度制限）は変更せず、コライダーと衝突半径のみで自然に貫通を防ぎます。",
+                    "チェックした PhysBone とその使用コライダーだけを非破壊で適用します（Limit は変更しません）。",
                     EditorStyles.wordWrappedMiniLabel);
                 EditorGUILayout.EndVertical();
 
@@ -84,6 +79,9 @@ namespace PenetrationPrevention.Editor
 
                 EditorGUI.BeginChangeCheck();
                 EditorGUILayout.PropertyField(
+                    settingsProp.FindPropertyRelative("separateOutfitColliders"),
+                    new GUIContent("服の脱ぎ着に連動する", "素体と衣装のコライダーを分離し、服を脱いだ時に元の服のコライダーが自動で消えるようにします。"));
+                EditorGUILayout.PropertyField(
                     settingsProp.FindPropertyRelative("avoidPhysBoneRoots"),
                     new GUIContent("付け根にコライダーを入れない", "PhysBone の生え際・ウエスト等の付け根にコライダーが重ならないようにします。"));
                 if (EditorGUI.EndChangeCheck()) refitChanged = true;
@@ -91,6 +89,9 @@ namespace PenetrationPrevention.Editor
                 EditorGUILayout.PropertyField(
                     serializedObject.FindProperty("showColliderGizmos"),
                     new GUIContent("SceneView にコライダー表示"));
+                EditorGUILayout.PropertyField(
+                    serializedObject.FindProperty("showPhysBoneGizmos"),
+                    new GUIContent("SceneView に PB 半径を表示"));
 
                 EditorGUILayout.Space(4);
 

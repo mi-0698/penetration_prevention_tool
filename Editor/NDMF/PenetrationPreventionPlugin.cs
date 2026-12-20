@@ -47,20 +47,50 @@ namespace PenetrationPrevention.Editor
                 PhysBoneAnalyzer.AnalyzeAllPhysBones(guard, preserveExistingManualRules: true);
             }
 
+            // Collect only the collider IDs actually referenced by at least one enabled PhysBone rule
+            var referencedColliderIds = new HashSet<string>();
+            bool anyEnabledRule = false;
+            if (guard.physBoneRules != null)
+            {
+                foreach (var rule in guard.physBoneRules)
+                {
+                    if (rule == null || !rule.enabled || rule.targetPhysBone == null) continue;
+                    anyEnabledRule = true;
+                    if (rule.assignedColliderIds != null)
+                    {
+                        foreach (var cid in rule.assignedColliderIds)
+                        {
+                            if (!string.IsNullOrEmpty(cid)) referencedColliderIds.Add(cid);
+                        }
+                    }
+                }
+            }
+
+            if (!anyEnabledRule) return;
+
             var createdCollidersById = new Dictionary<string, VRCPhysBoneCollider>();
             float globalPad = guard.settings.globalPadding;
 
-            // 1. Instantiate VRCPhysBoneColliders under each fitted target bone
+            // 1. Instantiate ONLY the VRCPhysBoneColliders actually used by selected PhysBones
             if (guard.colliderSpecs != null)
             {
                 for (int i = 0; i < guard.colliderSpecs.Count; i++)
                 {
                     var spec = guard.colliderSpecs[i];
                     if (spec == null || !spec.enabled || spec.rootTransform == null) continue;
+                    if (!referencedColliderIds.Contains(spec.id)) continue;
 
                     string safeName = string.IsNullOrWhiteSpace(spec.label) ? $"Collider_{i}" : spec.label.Trim();
                     var holder = new GameObject($"PPGuard_Col_{safeName}");
-                    holder.transform.SetParent(spec.rootTransform, false);
+
+                    // If this collider belongs to a toggleable outfit, parent it under the outfit GameObject
+                    // while keeping col.rootTransform pointing at the avatar bone!
+                    // When the outfit is toggled OFF in VRChat (m_IsActive=false), VRCPhysBoneCollider.OnDisable
+                    // automatically removes it from PhysBoneManager so only slim base body colliders remain.
+                    Transform parentTf = spec.toggleHostObject != null
+                        ? spec.toggleHostObject.transform
+                        : spec.rootTransform;
+                    holder.transform.SetParent(parentTf, false);
                     holder.transform.localPosition = Vector3.zero;
                     holder.transform.localRotation = Quaternion.identity;
                     holder.transform.localScale = Vector3.one;

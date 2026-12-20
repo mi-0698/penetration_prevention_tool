@@ -46,6 +46,7 @@ namespace PenetrationPrevention
     public enum TestPosePreset
     {
         Rest,
+        Stand,
         Sit,
         Crouch,
         LeanForward,
@@ -69,6 +70,8 @@ namespace PenetrationPrevention
         public string label = "コライダー";
         public BodyRegion region = BodyRegion.Custom;
         public Transform rootTransform;
+        [Tooltip("衣装連動コライダーの場合、このオブジェクトの Active 状態（服の着脱）に連動してコライダーが自動 ON/OFF されます。null なら素体用（常時 ON）。")]
+        public GameObject toggleHostObject;
         public VRCPhysBoneColliderBase.ShapeType shapeType = VRCPhysBoneColliderBase.ShapeType.Capsule;
         public Vector3 position = Vector3.zero;
         public Quaternion rotation = Quaternion.identity;
@@ -88,6 +91,7 @@ namespace PenetrationPrevention
                 label = label,
                 region = region,
                 rootTransform = rootTransform,
+                toggleHostObject = toggleHostObject,
                 shapeType = shapeType,
                 position = position,
                 rotation = rotation,
@@ -152,6 +156,16 @@ namespace PenetrationPrevention
     [Serializable]
     public class GuardGlobalSettings
     {
+        [Tooltip("素体コライダーと衣装コライダーを自動で分離し、衣装コライダーを服の GameObject に連動配置します。VRChat で服を脱ぐとその服用のコライダーも自動で消えます。")]
+        public bool separateOutfitColliders = true;
+
+        [Tooltip("衣装が素体よりこの厚み（メートル）以上大きい部位だけ衣装連動コライダーを作ります（タイトな服の無駄な重複生成を防ぎます）。")]
+        [Range(0.002f, 0.03f)]
+        public float outfitThicknessThreshold = 0.006f;
+
+        [Tooltip("シーン上で現在非表示になっている着脱衣装（FX Animator で切り替えられる服）にも衣装連動コライダーを事前生成します。")]
+        public bool includeInactiveToggleOutfits = false;
+
         [Tooltip("PhysBone の付け根（生え際・ウエスト等）にコライダーが重ならないよう、付け根ボーンの紐づけ回避と隣接コライダー端の自動調整を行います。")]
         public bool avoidPhysBoneRoots = true;
 
@@ -204,19 +218,23 @@ namespace PenetrationPrevention
         [Tooltip("PhysBone の根元（t=0）の衝突半径を 0 にして先端へ向かって滑らかに立ち上げます（生え際のブルブル振動や浮きを防ぎます）。")]
         public bool rootRadiusTaper = true;
 
-        [Tooltip("通常姿勢でコライダーと干渉しないように、PhysBone の自動半径を静止時の隙間以下に自動制限します（元の揺れを邪魔しないための重要機能）。")]
-        public bool clampRadiusToRestClearance = true;
+        [Tooltip("通常姿勢でコライダーと干渉しないように、PhysBone の自動半径を静止時の隙間以下に自動制限します（ボーンとメッシュが離れている場合はオフ推奨）。")]
+        public bool clampRadiusToRestClearance = false;
 
-        [Tooltip("揺れものメッシュの厚みに対してどの割合を衝突半径にするか（0.35〜0.50 で元の動きを保ちつつ貫通を防止）。")]
-        [Range(0.15f, 1.0f)]
-        public float radiusThicknessRatio = 0.42f;
+        [Tooltip("ボーンにウェイトが乗っているメッシュ頂点のうち、何割までを Radius の範囲内に収めるか（0.95 で外れ値を除いたメッシュ全体を包含します）。")]
+        [Range(0.75f, 1.0f)]
+        public float meshRadiusCoverageQuantile = 0.95f;
+
+        [Tooltip("算出したメッシュ包含半径に対する倍率（1.0 でボーンから離れたメッシュ表面までそのまま半径範囲内に収めます）。")]
+        [Range(0.20f, 1.50f)]
+        public float radiusThicknessRatio = 1.0f;
 
         [Tooltip("NDMF ビルド時（Modular Avatar による衣装統合後）に、手動ロック以外のコライダーを自動で再フィットします。")]
         public bool autoRefitOnBuild = true;
 
-        [Tooltip("自動算出する PhysBone の最小・最大半径（メートル）。")]
+        [Tooltip("自動算出する PhysBone の最小・最大半径（メートル）。ボーンとメッシュが離れている衣装にも対応できるよう広めに設定しています。")]
         public float minPhysBoneRadius = 0.004f;
-        public float maxPhysBoneRadius = 0.035f;
+        public float maxPhysBoneRadius = 0.20f;
 
         [Tooltip("角度制限（Limit）自動算出時に、最寄りコライダー表面から確保する安全角度（度）。")]
         [Range(0f, 25f)]
@@ -243,10 +261,11 @@ namespace PenetrationPrevention
                     maxCollidersPerPhysBone = 4;
                     preventRestPoseInsideOverlap = true;
                     rootRadiusTaper = true;
-                    clampRadiusToRestClearance = true;
-                    radiusThicknessRatio = 0.38f;
+                    clampRadiusToRestClearance = false;
+                    meshRadiusCoverageQuantile = 0.95f;
+                    radiusThicknessRatio = 0.95f;
                     minPhysBoneRadius = 0.004f;
-                    maxPhysBoneRadius = 0.030f;
+                    maxPhysBoneRadius = 0.20f;
                     break;
 
                 case GuardTuningPreset.Balanced:
@@ -260,10 +279,11 @@ namespace PenetrationPrevention
                     maxCollidersPerPhysBone = 5;
                     preventRestPoseInsideOverlap = true;
                     rootRadiusTaper = true;
-                    clampRadiusToRestClearance = true;
-                    radiusThicknessRatio = 0.50f;
+                    clampRadiusToRestClearance = false;
+                    meshRadiusCoverageQuantile = 0.96f;
+                    radiusThicknessRatio = 1.00f;
                     minPhysBoneRadius = 0.005f;
-                    maxPhysBoneRadius = 0.045f;
+                    maxPhysBoneRadius = 0.20f;
                     break;
 
                 case GuardTuningPreset.Strict:
@@ -278,9 +298,10 @@ namespace PenetrationPrevention
                     preventRestPoseInsideOverlap = true;
                     rootRadiusTaper = true;
                     clampRadiusToRestClearance = false;
-                    radiusThicknessRatio = 0.68f;
+                    meshRadiusCoverageQuantile = 0.98f;
+                    radiusThicknessRatio = 1.08f;
                     minPhysBoneRadius = 0.006f;
-                    maxPhysBoneRadius = 0.070f;
+                    maxPhysBoneRadius = 0.25f;
                     break;
             }
         }

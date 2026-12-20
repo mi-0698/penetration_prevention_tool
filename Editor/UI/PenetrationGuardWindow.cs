@@ -15,6 +15,7 @@ namespace PenetrationPrevention.Editor
         private int _advancedSubTab = 0; // 0: コライダー個別, 1: PhysBone 個別, 2: 詳細パラメーター
 
         private Vector2 _easyScroll;
+        private Vector2 _easyPbPickerScroll;
         private Vector2 _colliderListScroll;
         private Vector2 _colliderDetailScroll;
         private Vector2 _pbListScroll;
@@ -26,6 +27,18 @@ namespace PenetrationPrevention.Editor
         private bool _showSwayOptionsFoldout = false;
         private PerformanceBudgetReport _perfReport;
         private double _lastPerfUpdate;
+
+        private PhysBoneGuardRule _lastFocusedHoldRule;
+        private double _lastHoldFocusTime;
+        private readonly Dictionary<string, bool> _groupFoldouts = new Dictionary<string, bool>();
+
+        private class PhysBoneGroup
+        {
+            public string Key;
+            public string Title;
+            public int SortOrder;
+            public readonly List<(int ruleIndex, PhysBoneGuardRule rule)> Items = new List<(int, PhysBoneGuardRule)>();
+        }
 
         private static GUIStyle _leftClippedButtonStyle;
 
@@ -64,6 +77,8 @@ namespace PenetrationPrevention.Editor
 
         private void OnEnable()
         {
+            wantsMouseMove = true;
+            wantsMouseEnterLeaveWindow = true;
             if (_guard == null) TryAutoBindFromSelection();
             PenetrationSceneOverlay.WindowTrackedGuard = _guard;
             Selection.selectionChanged += OnSelectionChanged;
@@ -74,6 +89,7 @@ namespace PenetrationPrevention.Editor
         {
             Selection.selectionChanged -= OnSelectionChanged;
             GuardAutoUpdater.OnAutoUpdated -= OnGuardAutoUpdated;
+            PenetrationSceneOverlay.ClearHighlight();
             if (PenetrationSceneOverlay.WindowTrackedGuard == _guard)
             {
                 PenetrationSceneOverlay.WindowTrackedGuard = null;
@@ -149,10 +165,17 @@ namespace PenetrationPrevention.Editor
 
         private void OnGUI()
         {
+            if (Event.current.type == EventType.MouseLeaveWindow)
+            {
+                PenetrationSceneOverlay.ClearHighlight();
+                Repaint();
+            }
+
             DrawTopBar();
 
             if (_guard == null)
             {
+                PenetrationSceneOverlay.ClearHighlight();
                 DrawEmptyState();
                 return;
             }
@@ -170,6 +193,7 @@ namespace PenetrationPrevention.Editor
             if (nextMain != _mainTab)
             {
                 _mainTab = nextMain;
+                PenetrationSceneOverlay.ClearHighlight();
                 SceneView.RepaintAll();
             }
             EditorGUILayout.EndHorizontal();
@@ -183,6 +207,11 @@ namespace PenetrationPrevention.Editor
             else
             {
                 DrawAdvancedTab();
+            }
+
+            if (Event.current.type == EventType.MouseMove)
+            {
+                Repaint();
             }
         }
 
@@ -340,15 +369,207 @@ namespace PenetrationPrevention.Editor
                 EditorGUILayout.EndHorizontal();
 
                 EditorGUILayout.LabelField(
-                    $"コライダー {_perfReport.TotalColliders} 個（生成 {_perfReport.GeneratedColliders}）　|　対象 PhysBone {_guard.physBoneRules.Count} 個　|　衝突チェック {_perfReport.TotalCollisionChecks}",
-                    EditorStyles.miniLabel);
+                    $"対象アバター: {avatarName}　|　選択 PB: {CountEnabledRules()} / {_guard.physBoneRules.Count}　|　使用コライダー: {_perfReport.GeneratedColliders} 個（衝突チェック {_perfReport.TotalCollisionChecks}）",
+                    EditorStyles.wordWrappedMiniLabel);
                 EditorGUILayout.EndVertical();
 
                 EditorGUILayout.Space(6);
 
-                // STEP 1: 強さを選ぶ（1 ポチ）
+                // STEP 1: 編集する PhysBone を選ぶ（最初は未選択）
                 EditorGUILayout.BeginVertical(EditorStyles.helpBox);
-                EditorGUILayout.LabelField("ステップ 1：貫通防止の強さを選ぶ", EditorStyles.boldLabel);
+                EditorGUILayout.BeginHorizontal();
+                int enabledPbCount = CountEnabledRules();
+                EditorGUILayout.LabelField($"ステップ 1：編集する PhysBone を選ぶ（選択中: {enabledPbCount} / {_guard.physBoneRules.Count}）", EditorStyles.boldLabel);
+                GUILayout.FlexibleSpace();
+                EditorGUILayout.LabelField("カーソル合わせ／長押しで Scene ハイライト", EditorStyles.miniLabel, GUILayout.Width(225));
+                EditorGUILayout.EndHorizontal();
+
+                EditorGUILayout.BeginHorizontal();
+                if (GUILayout.Button("すべて選択", GUILayout.Height(21)))
+                {
+                    SetRulesEnabledByFilter(_ => true);
+                }
+                if (GUILayout.Button("すべて解除", GUILayout.Height(21)))
+                {
+                    SetRulesEnabledByFilter(_ => false);
+                }
+                if (GUILayout.Button("髪だけ", GUILayout.Height(21)))
+                {
+                    SetRulesEnabledByFilter(r => r.detectedCategory == PhysBoneCategory.Hair);
+                }
+                if (GUILayout.Button("スカート・衣装", GUILayout.Height(21)))
+                {
+                    SetRulesEnabledByFilter(r =>
+                        r.detectedCategory == PhysBoneCategory.Skirt ||
+                        r.detectedCategory == PhysBoneCategory.CapeOrCoat ||
+                        r.detectedCategory == PhysBoneCategory.Sleeve ||
+                        r.detectedCategory == PhysBoneCategory.RibbonOrAccessory);
+                }
+                EditorGUILayout.EndHorizontal();
+
+                EditorGUILayout.Space(3);
+
+                PhysBoneGuardRule hoveredEasyRule = null;
+                List<PhysBoneGuardRule> hoveredGroupRules = null;
+                if (_guard.physBoneRules.Count == 0)
+                {
+                    EditorGUILayout.LabelField("このアバターに PhysBone が見つかりませんでした。", EditorStyles.miniLabel);
+                }
+                else
+                {
+                    var groups = BuildPhysBoneGroups();
+                    int cols = Mathf.Clamp(Mathf.FloorToInt((position.width - 68f) / 210f), 2, 4);
+                    float listHeight = Mathf.Clamp(position.height * 0.34f, 120f, 240f);
+
+                    _easyPbPickerScroll = EditorGUILayout.BeginScrollView(_easyPbPickerScroll, GUILayout.Height(listHeight));
+                    for (int g = 0; g < groups.Count; g++)
+                    {
+                        var grp = groups[g];
+                        int grpEnabled = 0;
+                        for (int k = 0; k < grp.Items.Count; k++)
+                        {
+                            if (grp.Items[k].rule.enabled) grpEnabled++;
+                        }
+
+                        if (!_groupFoldouts.TryGetValue(grp.Key, out bool expanded))
+                        {
+                            expanded = true;
+                            _groupFoldouts[grp.Key] = true;
+                        }
+
+                        // グループ見出しバー（一括チェック + 折りたたみ + 見出しホバーでグループ全体ハイライト）
+                        EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
+
+                        bool allOn = grpEnabled == grp.Items.Count && grp.Items.Count > 0;
+                        bool mixed = grpEnabled > 0 && grpEnabled < grp.Items.Count;
+                        EditorGUI.showMixedValue = mixed;
+                        EditorGUI.BeginChangeCheck();
+                        bool nextAll = EditorGUILayout.Toggle(allOn, GUILayout.Width(18));
+                        EditorGUI.showMixedValue = false;
+                        if (EditorGUI.EndChangeCheck())
+                        {
+                            Undo.RecordObject(_guard, $"グループ一括切替 ({grp.Title})");
+                            for (int k = 0; k < grp.Items.Count; k++)
+                            {
+                                grp.Items[k].rule.enabled = nextAll;
+                            }
+                            EditorUtility.SetDirty(_guard);
+                            RefreshPerformanceStats(force: true);
+                            if (PenetrationSimulator.IsPreviewActive) PenetrationSimulator.RefreshPreview(true);
+                            SceneView.RepaintAll();
+                        }
+
+                        string foldIcon = expanded ? "▼" : "▶";
+                        if (GUILayout.Button(
+                            new GUIContent($"{foldIcon} {grp.Title}（{grpEnabled} / {grp.Items.Count}）", "カーソルを合わせるとこの親グループの PB をまとめて SceneView ハイライトします"),
+                            EditorStyles.boldLabel,
+                            GUILayout.ExpandWidth(true)))
+                        {
+                            _groupFoldouts[grp.Key] = !expanded;
+                        }
+                        EditorGUILayout.EndHorizontal();
+
+                        Rect headerRect = GUILayoutUtility.GetLastRect();
+                        if (headerRect.Contains(Event.current.mousePosition))
+                        {
+                            hoveredGroupRules = grp.Items.Select(x => x.rule).ToList();
+                        }
+
+                        if (!expanded) continue;
+
+                        EditorGUI.indentLevel++;
+                        int idx = 0;
+                        for (int k = 0; k < grp.Items.Count; k++)
+                        {
+                            var rule = grp.Items[k].rule;
+                            if (idx % cols == 0) EditorGUILayout.BeginHorizontal();
+
+                            string catJa = GuardLabelsJa.CategoryName(rule.detectedCategory);
+                            string pbLabel = $"{rule.targetPhysBone.name}";
+                            bool isHighlighted = PenetrationSceneOverlay.IsRuleHighlighted(rule);
+
+                            var prevBg = GUI.backgroundColor;
+                            if (isHighlighted) GUI.backgroundColor = new Color(1.0f, 0.82f, 0.35f);
+                            EditorGUILayout.BeginHorizontal(EditorStyles.helpBox, GUILayout.MinWidth(170));
+                            GUI.backgroundColor = prevBg;
+
+                            EditorGUI.BeginChangeCheck();
+                            bool nextOn = EditorGUILayout.ToggleLeft(
+                                new GUIContent(pbLabel, $"{rule.targetPhysBone.name}（{catJa} / ボーン数 {rule.chainBoneCount}）\nカーソル合わせ／「確認」長押しで SceneView ハイライト"),
+                                rule.enabled,
+                                GUILayout.ExpandWidth(true));
+                            if (EditorGUI.EndChangeCheck())
+                            {
+                                Undo.RecordObject(_guard, "編集対象 PhysBone を切替");
+                                rule.enabled = nextOn;
+                                EditorUtility.SetDirty(_guard);
+                                RefreshPerformanceStats(force: true);
+                                if (PenetrationSimulator.IsPreviewActive) PenetrationSimulator.RefreshPreview(true);
+                                SceneView.RepaintAll();
+                            }
+
+                            if (GUILayout.RepeatButton(new GUIContent("確認", "押している間 SceneView でハイライト表示し、対象へカメラを向けます"), EditorStyles.miniButton, GUILayout.Width(36)))
+                            {
+                                hoveredEasyRule = rule;
+                                if (_lastFocusedHoldRule != rule || EditorApplication.timeSinceStartup - _lastHoldFocusTime > 0.6)
+                                {
+                                    var root = rule.targetPhysBone.rootTransform != null ? rule.targetPhysBone.rootTransform : rule.targetPhysBone.transform;
+                                    if (root != null)
+                                    {
+                                        FocusScenePoint(root.position, 0.45f);
+                                        _lastFocusedHoldRule = rule;
+                                        _lastHoldFocusTime = EditorApplication.timeSinceStartup;
+                                    }
+                                }
+                            }
+
+                            EditorGUILayout.EndHorizontal();
+
+                            Rect itemRect = GUILayoutUtility.GetLastRect();
+                            if (itemRect.Contains(Event.current.mousePosition))
+                            {
+                                hoveredEasyRule = rule;
+                            }
+
+                            idx++;
+                            if (idx % cols == 0) EditorGUILayout.EndHorizontal();
+                        }
+                        if (idx % cols != 0) EditorGUILayout.EndHorizontal();
+                        EditorGUI.indentLevel--;
+                        EditorGUILayout.Space(2);
+                    }
+                    EditorGUILayout.EndScrollView();
+
+                    if (Event.current.type == EventType.Repaint || Event.current.type == EventType.MouseMove || Event.current.type == EventType.MouseDown || Event.current.type == EventType.MouseUp)
+                    {
+                        if (hoveredEasyRule != null)
+                        {
+                            PenetrationSceneOverlay.SetHighlightedRule(_guard, hoveredEasyRule);
+                        }
+                        else if (hoveredGroupRules != null && hoveredGroupRules.Count > 0)
+                        {
+                            PenetrationSceneOverlay.SetHighlightedRules(_guard, hoveredGroupRules);
+                        }
+                        else
+                        {
+                            PenetrationSceneOverlay.ClearHighlight();
+                        }
+                    }
+
+                    if (enabledPbCount == 0)
+                    {
+                        EditorGUILayout.HelpBox(
+                            "最初に、貫通対策を適用したい PhysBone（または親グループ）にチェックを入れてください。",
+                            MessageType.Info);
+                    }
+                }
+                EditorGUILayout.EndVertical();
+
+                EditorGUILayout.Space(6);
+
+                // STEP 2: 強さを選ぶ（1 ポチ）
+                EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+                EditorGUILayout.LabelField("ステップ 2：貫通防止の強さを選ぶ", EditorStyles.boldLabel);
                 EditorGUILayout.Space(2);
                 EditorGUILayout.BeginHorizontal();
                 DrawPresetButton(GuardTuningPreset.Natural, "自然（元動き優先）", "おすすめ。元の揺れを邪魔せず、付け根を避けて自然に貫通を防ぎます。");
@@ -379,28 +600,48 @@ namespace PenetrationPrevention.Editor
                 EditorGUI.BeginChangeCheck();
                 EditorGUILayout.PropertyField(
                     settingsProp.FindPropertyRelative("radiusThicknessRatio"),
-                    new GUIContent("PhysBone 半径の強さ", "揺れもの側の当たり判定（Radius）の太さ。Limit（角度制限）は変更しません。"));
+                    new GUIContent("PhysBone 半径の強さ", "ウェイト付きメッシュ外形に対する半径倍率（1.0 でボーンから離れたメッシュまで丸ごと範囲内に入れます）。"));
                 if (EditorGUI.EndChangeCheck()) analyzeChanged = true;
 
                 EditorGUILayout.Space(4);
                 EditorGUILayout.BeginHorizontal();
                 EditorGUI.BeginChangeCheck();
+                var sepProp = settingsProp.FindPropertyRelative("separateOutfitColliders");
+                bool nextSep = EditorGUILayout.ToggleLeft(
+                    new GUIContent("服の脱ぎ着に連動する", "素体と衣装のコライダーを分離し、服を脱いだ時に元の服のコライダーが自動で消えるようにします。"),
+                    sepProp.boolValue,
+                    GUILayout.MinWidth(165));
+                if (EditorGUI.EndChangeCheck())
+                {
+                    sepProp.boolValue = nextSep;
+                    refitChanged = true;
+                }
+
+                EditorGUI.BeginChangeCheck();
                 var avoidProp = settingsProp.FindPropertyRelative("avoidPhysBoneRoots");
                 bool nextAvoid = EditorGUILayout.ToggleLeft(
-                    new GUIContent("付け根にコライダーを入れない", "髪・スカート・袖などの付け根にコライダーが来ないように自動回避します。"),
+                    new GUIContent("付け根にコライダーを入れない", "髪・スカート・しっぽ・触手などの付け根にコライダーが来ないように自動回避します。"),
                     avoidProp.boolValue,
-                    GUILayout.MinWidth(210));
+                    GUILayout.MinWidth(195));
                 if (EditorGUI.EndChangeCheck())
                 {
                     avoidProp.boolValue = nextAvoid;
                     refitChanged = true;
                 }
+                EditorGUILayout.EndHorizontal();
 
+                EditorGUILayout.BeginHorizontal();
                 var gizmoProp = so.FindProperty("showColliderGizmos");
                 gizmoProp.boolValue = EditorGUILayout.ToggleLeft(
-                    new GUIContent("SceneView にコライダーを表示", "フィットされたコライダーを SceneView に表示します。"),
+                    new GUIContent("コライダー表示（青:素体 / 緑:衣装連動）", "SceneView にコライダーを表示します。服をオフにすると緑の衣装コライダーも消えます。"),
                     gizmoProp.boolValue,
-                    GUILayout.MinWidth(190));
+                    GUILayout.MinWidth(240));
+
+                var pbGizmoProp = so.FindProperty("showPhysBoneGizmos");
+                pbGizmoProp.boolValue = EditorGUILayout.ToggleLeft(
+                    new GUIContent("PB 半径表示", "選択した PhysBone の衝突半径リングを SceneView に表示します。"),
+                    pbGizmoProp.boolValue,
+                    GUILayout.MinWidth(105));
                 EditorGUILayout.EndHorizontal();
 
                 if (so.ApplyModifiedProperties())
@@ -420,10 +661,10 @@ namespace PenetrationPrevention.Editor
 
                 EditorGUILayout.Space(6);
 
-                // STEP 2: ポーズで確認（1 ポチ）
+                // STEP 3: ポーズで確認（1 ポチ）
                 EditorGUILayout.BeginVertical(EditorStyles.helpBox);
                 EditorGUILayout.BeginHorizontal();
-                EditorGUILayout.LabelField("ステップ 2：ポーズで確認（元のデータは汚れません）", EditorStyles.boldLabel);
+                EditorGUILayout.LabelField("ステップ 3：ポーズで確認（元のデータは汚れません）", EditorStyles.boldLabel);
                 GUILayout.FlexibleSpace();
                 if (PenetrationSimulator.IsPreviewActive)
                 {
@@ -437,7 +678,7 @@ namespace PenetrationPrevention.Editor
                 EditorGUILayout.Space(4);
                 var quickPoses = new[]
                 {
-                    TestPosePreset.Rest,
+                    TestPosePreset.Stand,
                     TestPosePreset.Sit,
                     TestPosePreset.Crouch,
                     TestPosePreset.LeanForward,
@@ -454,14 +695,7 @@ namespace PenetrationPrevention.Editor
                     if (active) GUI.backgroundColor = new Color(0.35f, 0.72f, 1f);
                     if (GUILayout.Button(GuardLabelsJa.PoseName(preset), GUILayout.Height(26)))
                     {
-                        if (preset == TestPosePreset.Rest && !PenetrationSimulator.SimulateSway)
-                        {
-                            PenetrationSimulator.StopPreview();
-                        }
-                        else
-                        {
-                            PenetrationSimulator.BeginOrUpdatePreview(_guard, preset, 1f, true);
-                        }
+                        PenetrationSimulator.BeginOrUpdatePreview(_guard, preset, 1f, true);
                     }
                     GUI.backgroundColor = prevBg;
                 }
@@ -573,6 +807,200 @@ namespace PenetrationPrevention.Editor
             {
                 EditorGUIUtility.labelWidth = prevLabelWidth;
             }
+        }
+
+        /// <summary>
+        /// Groups PhysBones intuitively by their major parent:
+        /// - Distinct top-level outfit/prefab parents under avatarRoot (excluding Armature / generic PB containers)
+        /// - Otherwise by Humanoid major body region (Head -> Chest/Spine -> Arms -> Hips -> Legs)
+        /// </summary>
+        private List<PhysBoneGroup> BuildPhysBoneGroups()
+        {
+            var map = new Dictionary<string, PhysBoneGroup>();
+            if (_guard == null || _guard.physBoneRules == null) return new List<PhysBoneGroup>();
+
+            Transform avatarRoot = _guard.GetAvatarRoot();
+            Animator anim = _guard.FindAvatarAnimator();
+
+            // Build lookup from Humanoid bone Transform -> major body group (key, title, sortOrder)
+            var boneToMajor = new Dictionary<Transform, (string key, string title, int order)>();
+            if (anim != null && anim.isHuman)
+            {
+                void MapBone(HumanBodyBones hb, string key, string title, int order)
+                {
+                    var tf = anim.GetBoneTransform(hb);
+                    if (tf != null && !boneToMajor.ContainsKey(tf)) boneToMajor[tf] = (key, title, order);
+                }
+
+                MapBone(HumanBodyBones.Head, "body_head", "頭・顔まわり (Head)", 10);
+                MapBone(HumanBodyBones.Neck, "body_head", "頭・顔まわり (Head)", 10);
+                MapBone(HumanBodyBones.Jaw, "body_head", "頭・顔まわり (Head)", 10);
+
+                MapBone(HumanBodyBones.UpperChest, "body_chest", "胸・胴まわり (Chest)", 20);
+                MapBone(HumanBodyBones.Chest, "body_chest", "胸・胴まわり (Chest)", 20);
+                MapBone(HumanBodyBones.Spine, "body_chest", "胸・胴まわり (Chest)", 20);
+
+                MapBone(HumanBodyBones.LeftShoulder, "body_arms", "腕・肩まわり (Arms)", 30);
+                MapBone(HumanBodyBones.LeftUpperArm, "body_arms", "腕・肩まわり (Arms)", 30);
+                MapBone(HumanBodyBones.LeftLowerArm, "body_arms", "腕・肩まわり (Arms)", 30);
+                MapBone(HumanBodyBones.LeftHand, "body_arms", "腕・肩まわり (Arms)", 30);
+                MapBone(HumanBodyBones.RightShoulder, "body_arms", "腕・肩まわり (Arms)", 30);
+                MapBone(HumanBodyBones.RightUpperArm, "body_arms", "腕・肩まわり (Arms)", 30);
+                MapBone(HumanBodyBones.RightLowerArm, "body_arms", "腕・肩まわり (Arms)", 30);
+                MapBone(HumanBodyBones.RightHand, "body_arms", "腕・肩まわり (Arms)", 30);
+
+                MapBone(HumanBodyBones.Hips, "body_hips", "腰・スカート・しっぽ (Hips)", 40);
+
+                MapBone(HumanBodyBones.LeftUpperLeg, "body_legs", "脚・足まわり (Legs)", 50);
+                MapBone(HumanBodyBones.LeftLowerLeg, "body_legs", "脚・足まわり (Legs)", 50);
+                MapBone(HumanBodyBones.LeftFoot, "body_legs", "脚・足まわり (Legs)", 50);
+                MapBone(HumanBodyBones.LeftToes, "body_legs", "脚・足まわり (Legs)", 50);
+                MapBone(HumanBodyBones.RightUpperLeg, "body_legs", "脚・足まわり (Legs)", 50);
+                MapBone(HumanBodyBones.RightLowerLeg, "body_legs", "脚・足まわり (Legs)", 50);
+                MapBone(HumanBodyBones.RightFoot, "body_legs", "脚・足まわり (Legs)", 50);
+                MapBone(HumanBodyBones.RightToes, "body_legs", "脚・足まわり (Legs)", 50);
+            }
+
+            for (int i = 0; i < _guard.physBoneRules.Count; i++)
+            {
+                var rule = _guard.physBoneRules[i];
+                if (rule == null || rule.targetPhysBone == null) continue;
+
+                var pb = rule.targetPhysBone;
+                Transform pbRoot = pb.rootTransform != null ? pb.rootTransform : pb.transform;
+
+                string key = null;
+                string title = null;
+                int order = 90;
+
+                // 1. Check if this PB lives inside a distinct top-level outfit/accessory prefab under avatarRoot
+                Transform topChildOfComponent = FindTopLevelChildUnder(pb.transform, avatarRoot);
+                Transform topChildOfRoot = FindTopLevelChildUnder(pbRoot, avatarRoot);
+                Transform distinctOutfitParent = !IsGenericContainerName(topChildOfRoot) ? topChildOfRoot :
+                                                 !IsGenericContainerName(topChildOfComponent) ? topChildOfComponent : null;
+
+                // 2. Check Humanoid ancestor of the animated bone root
+                (string key, string title, int order)? humanGroup = null;
+                Transform cur = pbRoot;
+                while (cur != null)
+                {
+                    if (boneToMajor.TryGetValue(cur, out var found))
+                    {
+                        humanGroup = found;
+                        break;
+                    }
+                    if (cur == avatarRoot) break;
+                    cur = cur.parent;
+                }
+
+                if (distinctOutfitParent != null && !IsUnderArmature(pbRoot, avatarRoot))
+                {
+                    // Separate MA outfit / accessory prefab under avatar root
+                    key = $"outfit_{distinctOutfitParent.name}";
+                    title = $"衣装・小物：{distinctOutfitParent.name}";
+                    order = 60;
+                }
+                else if (humanGroup.HasValue)
+                {
+                    // Main avatar body hierarchy grouped by major Humanoid parent
+                    key = humanGroup.Value.key;
+                    title = humanGroup.Value.title;
+                    order = humanGroup.Value.order;
+                }
+                else if (distinctOutfitParent != null)
+                {
+                    key = $"parent_{distinctOutfitParent.name}";
+                    title = $"親オブジェクト：{distinctOutfitParent.name}";
+                    order = 70;
+                }
+                else
+                {
+                    key = "other";
+                    title = "その他";
+                    order = 99;
+                }
+
+                if (!map.TryGetValue(key, out var group))
+                {
+                    group = new PhysBoneGroup { Key = key, Title = title, SortOrder = order };
+                    map[key] = group;
+                }
+                group.Items.Add((i, rule));
+            }
+
+            var list = map.Values.ToList();
+            list.Sort((a, b) =>
+            {
+                int cmp = a.SortOrder.CompareTo(b.SortOrder);
+                return cmp != 0 ? cmp : string.Compare(a.Title, b.Title, StringComparison.OrdinalIgnoreCase);
+            });
+
+            foreach (var g in list)
+            {
+                g.Items.Sort((a, b) => string.Compare(
+                    a.rule.targetPhysBone.name,
+                    b.rule.targetPhysBone.name,
+                    StringComparison.OrdinalIgnoreCase));
+            }
+
+            return list;
+        }
+
+        private static Transform FindTopLevelChildUnder(Transform target, Transform avatarRoot)
+        {
+            if (target == null || avatarRoot == null || target == avatarRoot) return null;
+            Transform cur = target;
+            while (cur != null && cur.parent != null && cur.parent != avatarRoot)
+            {
+                cur = cur.parent;
+            }
+            return cur != null && cur.parent == avatarRoot ? cur : null;
+        }
+
+        private static bool IsUnderArmature(Transform target, Transform avatarRoot)
+        {
+            Transform top = FindTopLevelChildUnder(target, avatarRoot);
+            if (top == null) return false;
+            string n = top.name.ToLowerInvariant();
+            return n.Contains("armature") || n.Contains("amature") || n.Contains("skeleton") || n == "root" || n == "hips";
+        }
+
+        private static bool IsGenericContainerName(Transform top)
+        {
+            if (top == null) return true;
+            string n = top.name.ToLowerInvariant();
+            return n.Contains("armature") || n.Contains("amature") || n.Contains("skeleton") ||
+                   n == "pb" || n == "physbone" || n == "physbones" || n == "phys_bone" ||
+                   n == "dynamics" || n == "root" || n == "hips";
+        }
+
+        private int CountEnabledRules()
+        {
+            if (_guard == null || _guard.physBoneRules == null) return 0;
+            int c = 0;
+            for (int i = 0; i < _guard.physBoneRules.Count; i++)
+            {
+                var r = _guard.physBoneRules[i];
+                if (r != null && r.enabled && r.targetPhysBone != null) c++;
+            }
+            return c;
+        }
+
+        private void SetRulesEnabledByFilter(Func<PhysBoneGuardRule, bool> predicate)
+        {
+            if (_guard == null || _guard.physBoneRules == null) return;
+            Undo.RecordObject(_guard, "編集対象 PhysBone を一括変更");
+            for (int i = 0; i < _guard.physBoneRules.Count; i++)
+            {
+                var r = _guard.physBoneRules[i];
+                if (r == null || r.targetPhysBone == null) continue;
+                r.enabled = predicate(r);
+            }
+            EditorUtility.SetDirty(_guard);
+            RefreshPerformanceStats(force: true);
+            if (PenetrationSimulator.IsPreviewActive) PenetrationSimulator.RefreshPreview(true);
+            SceneView.RepaintAll();
+            Repaint();
         }
 
         private void DrawPresetButton(GuardTuningPreset preset, string label, string tooltip)
@@ -702,8 +1130,11 @@ namespace PenetrationPrevention.Editor
                     }
                     EditorGUILayout.EndHorizontal();
 
+                    string hostDesc = spec.toggleHostObject != null
+                        ? $"衣装連動 ({spec.toggleHostObject.name} / {(spec.toggleHostObject.activeInHierarchy ? "着用中" : "脱衣中")})"
+                        : "素体（常時 ON）";
                     EditorGUILayout.LabelField(
-                        $"部位: {GuardLabelsJa.RegionName(spec.region)}　|　フィット頂点数: {spec.fittedVertexCount}",
+                        $"部位: {GuardLabelsJa.RegionName(spec.region)}　|　種類: {hostDesc}　|　頂点数: {spec.fittedVertexCount}",
                         EditorStyles.wordWrappedMiniLabel);
                     EditorGUILayout.Space(4);
 
@@ -711,6 +1142,9 @@ namespace PenetrationPrevention.Editor
                     string newLabel = EditorGUILayout.TextField("名前", spec.label);
                     bool newEnabled = EditorGUILayout.Toggle("有効", spec.enabled);
                     Transform newRoot = (Transform)EditorGUILayout.ObjectField("追従ボーン", spec.rootTransform, typeof(Transform), true);
+                    GameObject newHost = (GameObject)EditorGUILayout.ObjectField(
+                        new GUIContent("連動衣装 (任意)", "指定した衣装が OFF になると、このコライダーも自動で OFF になります。空欄なら素体用（常時 ON）。"),
+                        spec.toggleHostObject, typeof(GameObject), true);
                     var newShape = (VRCPhysBoneColliderBase.ShapeType)EditorGUILayout.EnumPopup("形状", spec.shapeType);
                     Vector3 newPos = EditorGUILayout.Vector3Field("ローカル位置", spec.position);
                     Vector3 euler = spec.rotation.eulerAngles;
@@ -734,6 +1168,7 @@ namespace PenetrationPrevention.Editor
                         spec.label = newLabel;
                         spec.enabled = newEnabled;
                         spec.rootTransform = newRoot;
+                        spec.toggleHostObject = newHost;
                         spec.shapeType = newShape;
                         spec.position = newPos;
                         spec.rotation = Quaternion.Euler(newEuler);
@@ -809,44 +1244,94 @@ namespace PenetrationPrevention.Editor
             _pbSearchQuery = EditorGUILayout.TextField(_pbSearchQuery, EditorStyles.toolbarSearchField);
             EditorGUILayout.Space(4);
 
+            PhysBoneGuardRule hoveredAdvRule = null;
+            List<PhysBoneGuardRule> hoveredAdvGroupRules = null;
+            var advGroups = BuildPhysBoneGroups();
+
             _pbListScroll = EditorGUILayout.BeginScrollView(_pbListScroll);
-            for (int i = 0; i < _guard.physBoneRules.Count; i++)
+            for (int g = 0; g < advGroups.Count; g++)
             {
-                var rule = _guard.physBoneRules[i];
-                if (rule == null || rule.targetPhysBone == null) continue;
-                string pbName = rule.targetPhysBone.name;
-                string catJa = GuardLabelsJa.CategoryName(rule.detectedCategory);
-                if (!string.IsNullOrEmpty(_pbSearchQuery) &&
-                    pbName.IndexOf(_pbSearchQuery, StringComparison.OrdinalIgnoreCase) < 0 &&
-                    catJa.IndexOf(_pbSearchQuery, StringComparison.OrdinalIgnoreCase) < 0)
+                var grp = advGroups[g];
+                var filtered = new List<(int ruleIndex, PhysBoneGuardRule rule)>();
+                for (int k = 0; k < grp.Items.Count; k++)
                 {
-                    continue;
+                    var item = grp.Items[k];
+                    string pbName = item.rule.targetPhysBone.name;
+                    string catJa = GuardLabelsJa.CategoryName(item.rule.detectedCategory);
+                    if (!string.IsNullOrEmpty(_pbSearchQuery) &&
+                        pbName.IndexOf(_pbSearchQuery, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        catJa.IndexOf(_pbSearchQuery, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        grp.Title.IndexOf(_pbSearchQuery, StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        continue;
+                    }
+                    filtered.Add(item);
                 }
+                if (filtered.Count == 0) continue;
 
-                bool isSelected = i == _guard.selectedRuleIndex;
-                EditorGUILayout.BeginHorizontal(isSelected ? EditorStyles.selectionRect : EditorStyles.label);
-
-                EditorGUI.BeginChangeCheck();
-                bool en = EditorGUILayout.Toggle(rule.enabled, GUILayout.Width(16));
-                if (EditorGUI.EndChangeCheck())
-                {
-                    Undo.RecordObject(_guard, "PhysBone ルール有効切替");
-                    rule.enabled = en;
-                    EditorUtility.SetDirty(_guard);
-                    RefreshPerformanceStats(force: true);
-                    SceneView.RepaintAll();
-                }
-
-                int colCount = rule.assignedColliderIds != null ? rule.assignedColliderIds.Count : 0;
-                string labelText = $"{pbName} [{catJa}] ({colCount})";
-                if (GUILayout.Button(new GUIContent(labelText, labelText), LeftButtonStyle, GUILayout.ExpandWidth(true)))
-                {
-                    _guard.selectedRuleIndex = i;
-                    SceneView.RepaintAll();
-                }
+                EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
+                EditorGUILayout.LabelField($"{grp.Title} ({filtered.Count})", EditorStyles.miniBoldLabel);
                 EditorGUILayout.EndHorizontal();
+                Rect hdrRect = GUILayoutUtility.GetLastRect();
+                if (hdrRect.Contains(Event.current.mousePosition))
+                {
+                    hoveredAdvGroupRules = filtered.Select(x => x.rule).ToList();
+                }
+
+                for (int k = 0; k < filtered.Count; k++)
+                {
+                    int ruleIndex = filtered[k].ruleIndex;
+                    var rule = filtered[k].rule;
+                    string pbName = rule.targetPhysBone.name;
+
+                    bool isSelected = ruleIndex == _guard.selectedRuleIndex;
+                    EditorGUILayout.BeginHorizontal(isSelected ? EditorStyles.selectionRect : EditorStyles.label);
+
+                    EditorGUI.BeginChangeCheck();
+                    bool en = EditorGUILayout.Toggle(rule.enabled, GUILayout.Width(16));
+                    if (EditorGUI.EndChangeCheck())
+                    {
+                        Undo.RecordObject(_guard, "PhysBone ルール有効切替");
+                        rule.enabled = en;
+                        EditorUtility.SetDirty(_guard);
+                        RefreshPerformanceStats(force: true);
+                        SceneView.RepaintAll();
+                    }
+
+                    int colCount = rule.assignedColliderIds != null ? rule.assignedColliderIds.Count : 0;
+                    string labelText = $"{pbName} ({colCount})";
+                    if (GUILayout.Button(new GUIContent(labelText, labelText), LeftButtonStyle, GUILayout.ExpandWidth(true)))
+                    {
+                        _guard.selectedRuleIndex = ruleIndex;
+                        SceneView.RepaintAll();
+                    }
+                    EditorGUILayout.EndHorizontal();
+
+                    Rect rowRect = GUILayoutUtility.GetLastRect();
+                    if (rowRect.Contains(Event.current.mousePosition))
+                    {
+                        hoveredAdvRule = rule;
+                    }
+                }
+                EditorGUILayout.Space(2);
             }
             EditorGUILayout.EndScrollView();
+
+            if (Event.current.type == EventType.Repaint || Event.current.type == EventType.MouseMove || Event.current.type == EventType.MouseDown || Event.current.type == EventType.MouseUp)
+            {
+                if (hoveredAdvRule != null)
+                {
+                    PenetrationSceneOverlay.SetHighlightedRule(_guard, hoveredAdvRule);
+                }
+                else if (hoveredAdvGroupRules != null && hoveredAdvGroupRules.Count > 0)
+                {
+                    PenetrationSceneOverlay.SetHighlightedRules(_guard, hoveredAdvGroupRules);
+                }
+                else
+                {
+                    PenetrationSceneOverlay.ClearHighlight();
+                }
+            }
             EditorGUILayout.EndVertical();
 
             // 右: 詳細（Limit は非表示・一切変更しない）
@@ -1019,8 +1504,11 @@ namespace PenetrationPrevention.Editor
                 bool analyzeChanged = false;
 
                 EditorGUILayout.BeginVertical(EditorStyles.helpBox);
-                EditorGUILayout.LabelField("コライダー形状・付け根回避パラメーター", EditorStyles.boldLabel);
+                EditorGUILayout.LabelField("コライダー形状・衣装連動・付け根回避パラメーター", EditorStyles.boldLabel);
                 EditorGUI.BeginChangeCheck();
+                EditorGUILayout.PropertyField(settingsProp.FindPropertyRelative("separateOutfitColliders"), new GUIContent("服の脱ぎ着に連動（衣装分離）"));
+                EditorGUILayout.PropertyField(settingsProp.FindPropertyRelative("outfitThicknessThreshold"), new GUIContent("衣装コライダー生成の厚み差 (m)"));
+                EditorGUILayout.PropertyField(settingsProp.FindPropertyRelative("includeInactiveToggleOutfits"), new GUIContent("非表示の着脱衣装も含める"));
                 EditorGUILayout.PropertyField(settingsProp.FindPropertyRelative("avoidPhysBoneRoots"), new GUIContent("付け根にコライダーを入れない"));
                 EditorGUILayout.PropertyField(settingsProp.FindPropertyRelative("rootAvoidanceMargin"), new GUIContent("付け根回避距離 (m)"));
                 EditorGUILayout.PropertyField(settingsProp.FindPropertyRelative("useEllipticalDualCapsules"), new GUIContent("胴体・腰を2本フィット"));
@@ -1044,6 +1532,7 @@ namespace PenetrationPrevention.Editor
                 EditorGUILayout.PropertyField(settingsProp.FindPropertyRelative("preventRestPoseInsideOverlap"), new GUIContent("初期めり込みを回避"));
                 EditorGUILayout.PropertyField(settingsProp.FindPropertyRelative("rootRadiusTaper"), new GUIContent("根元の半径を0にする"));
                 EditorGUILayout.PropertyField(settingsProp.FindPropertyRelative("clampRadiusToRestClearance"), new GUIContent("静止時の隙間内に自動制限"));
+                EditorGUILayout.PropertyField(settingsProp.FindPropertyRelative("meshRadiusCoverageQuantile"), new GUIContent("メッシュ半径包含率"));
                 EditorGUILayout.PropertyField(settingsProp.FindPropertyRelative("radiusThicknessRatio"), new GUIContent("メッシュ厚み反映率"));
                 EditorGUILayout.PropertyField(settingsProp.FindPropertyRelative("minPhysBoneRadius"), new GUIContent("PhysBone 最小半径 (m)"));
                 EditorGUILayout.PropertyField(settingsProp.FindPropertyRelative("maxPhysBoneRadius"), new GUIContent("PhysBone 最大半径 (m)"));
@@ -1100,7 +1589,8 @@ namespace PenetrationPrevention.Editor
                 return;
             }
 
-            var target = _guard.colliderSpecs.FirstOrDefault(s => s != null && s.region == oppositeRegion.Value);
+            var target = _guard.colliderSpecs.FirstOrDefault(s =>
+                s != null && s.region == oppositeRegion.Value && s.toggleHostObject == source.toggleHostObject);
             if (target == null || target.rootTransform == null)
             {
                 EditorUtility.DisplayDialog("左右ミラー", $"反対側の部位（{GuardLabelsJa.RegionName(oppositeRegion.Value)}）が見つかりません。", "OK");

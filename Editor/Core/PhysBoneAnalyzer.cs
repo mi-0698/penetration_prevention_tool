@@ -119,7 +119,8 @@ namespace PenetrationPrevention.Editor
                     rule = new PhysBoneGuardRule
                     {
                         targetPhysBone = pb,
-                        enabled = true,
+                        // Start unselected so the user chooses which PhysBones to edit first
+                        enabled = false,
                         autoAssignColliders = true,
                         keepExistingColliders = true,
                         overrideRadius = true,
@@ -361,6 +362,18 @@ namespace PenetrationPrevention.Editor
             var map = new Dictionary<Transform, List<Vector3>>();
             if (avatarRoot == null || targetTransforms == null || targetTransforms.Count == 0) return map;
 
+            // Also build normalized-name fallback for unmerged outfit armatures in Edit Mode
+            var nameToTarget = new Dictionary<string, Transform>(StringComparer.OrdinalIgnoreCase);
+            foreach (var tf in targetTransforms)
+            {
+                if (tf == null) continue;
+                string norm = MeshColliderFitter.NormalizeBoneName(tf.name);
+                if (!string.IsNullOrEmpty(norm) && !nameToTarget.ContainsKey(norm))
+                {
+                    nameToTarget[norm] = tf;
+                }
+            }
+
             var smrs = avatarRoot.GetComponentsInChildren<SkinnedMeshRenderer>(true);
             var tempMesh = new Mesh { name = "PPGuard_PBVertBake" };
             try
@@ -375,10 +388,21 @@ namespace PenetrationPrevention.Editor
                     var relevantBone = new Transform[bones.Length];
                     for (int b = 0; b < bones.Length; b++)
                     {
-                        if (bones[b] != null && targetTransforms.Contains(bones[b]))
+                        Transform boneTf = bones[b];
+                        if (boneTf == null) continue;
+                        if (targetTransforms.Contains(boneTf))
                         {
-                            relevantBone[b] = bones[b];
+                            relevantBone[b] = boneTf;
                             anyRelevant = true;
+                        }
+                        else
+                        {
+                            string norm = MeshColliderFitter.NormalizeBoneName(boneTf.name);
+                            if (nameToTarget.TryGetValue(norm, out var byName))
+                            {
+                                relevantBone[b] = byName;
+                                anyRelevant = true;
+                            }
                         }
                     }
                     if (!anyRelevant) continue;
@@ -414,12 +438,13 @@ namespace PenetrationPrevention.Editor
             Vector3 worldPos,
             Dictionary<Transform, List<Vector3>> map)
         {
-            if (weight < 0.30f || boneIdx < 0 || boneIdx >= relevantBone.Length) return;
+            // Include vertices weighted >= 0.20 so offset/flared outfit meshes are fully enclosed
+            if (weight < 0.20f || boneIdx < 0 || boneIdx >= relevantBone.Length) return;
             Transform bone = relevantBone[boneIdx];
             if (bone == null) return;
             if (!map.TryGetValue(bone, out var list))
             {
-                list = new List<Vector3>(64);
+                list = new List<Vector3>(128);
                 map[bone] = list;
             }
             list.Add(worldPos);
@@ -432,24 +457,33 @@ namespace PenetrationPrevention.Editor
             GuardGlobalSettings settings,
             PhysBoneGuardRule rule)
         {
-            // Bucket radial thickness samples across 5 normalized chain bins [0..4]
+            // Bucket vertex-to-bone distances across 5 normalized chain bins [0..4].
+            // Because distance is measured directly from the bone segment to every weighted mesh vertex,
+            // meshes offset away from the bone position are automatically enclosed inside the resulting radius!
             var binSamples = new List<float>[5];
-            for (int i = 0; i < 5; i++) binSamples[i] = new List<float>(32);
+            for (int i = 0; i < 5; i++) binSamples[i] = new List<float>(64);
 
             float rootScale = WorldColliderShape.GetUniformScale(chain.Root);
             float invScale = rootScale > 1e-5f ? 1f / rootScale : 1f;
 
             foreach (var seg in chain.Segments)
             {
-                int bin = Mathf.Clamp(Mathf.RoundToInt(seg.DepthT * 4f), 0, 4);
-                CollectThicknessForBone(seg.ParentBone, seg.WorldStart, seg.WorldEnd, boneVertexMap, binSamples[bin]);
+                int startBin = Mathf.Clamp(Mathf.RoundToInt(Mathf.Max(0f, seg.DepthT - (1f / Mathf.Max(1, chain.MaxDepth))) * 4f), 0, 4);
+                int endBin = Mathf.Clamp(Mathf.RoundToInt(seg.DepthT * 4f), 0, 4);
+
+                CollectMeshEnvelopeDistanceForBone(seg.ParentBone, seg.WorldStart, seg.WorldEnd, boneVertexMap, binSamples[startBin]);
                 if (seg.ChildBone != null)
                 {
-                    CollectThicknessForBone(seg.ChildBone, seg.WorldStart, seg.WorldEnd, boneVertexMap, binSamples[bin]);
+                    CollectMeshEnvelopeDistanceForBone(seg.ChildBone, seg.WorldStart, seg.WorldEnd, boneVertexMap, binSamples[endBin]);
+                }
+                else
+                {
+                    // Synthetic endpoint segment: measure tip vertices against the segment as well
+                    CollectMeshEnvelopeDistanceForBone(seg.ParentBone, seg.WorldStart, seg.WorldEnd, boneVertexMap, binSamples[endBin]);
                 }
             }
 
-            // Fallback if no segments (single bone without endpoint)
+            // Also include any leaf bones that have weighted vertices beyond their last joint
             if (chain.Segments.Count == 0 && chain.Root != null && boneVertexMap.TryGetValue(chain.Root, out var rootVerts))
             {
                 for (int i = 0; i < rootVerts.Count; i++)
@@ -460,12 +494,15 @@ namespace PenetrationPrevention.Editor
 
             float[] binRadii = new float[5];
             bool anySample = false;
-            float thicknessRatio = Mathf.Clamp(settings.radiusThicknessRatio, 0.15f, 1.0f);
+            float coverageQ = Mathf.Clamp(settings.meshRadiusCoverageQuantile, 0.75f, 1.0f);
+            float thicknessRatio = Mathf.Clamp(settings.radiusThicknessRatio, 0.20f, 1.50f);
+
             for (int i = 0; i < 5; i++)
             {
-                if (binSamples[i].Count >= 4)
+                if (binSamples[i].Count >= 1)
                 {
-                    float rawWorldR = ColliderGeometryUtil.Quantile(binSamples[i], 0.72f) * thicknessRatio;
+                    // Use high coverage quantile (default 95%) so offset/distant weighted meshes stay inside the radius
+                    float rawWorldR = ColliderGeometryUtil.Quantile(binSamples[i], coverageQ) * thicknessRatio;
                     float adjusted = rawWorldR * rule.radiusMultiplier + rule.radiusPadding;
                     binRadii[i] = Mathf.Clamp(adjusted, settings.minPhysBoneRadius, settings.maxPhysBoneRadius);
                     anySample = true;
@@ -478,17 +515,16 @@ namespace PenetrationPrevention.Editor
 
             if (!anySample)
             {
-                // Keep original radius if already sensible, otherwise gentle default
                 float origWorldR = pb.radius * rootScale;
                 float defaultR = origWorldR > 0.002f ? origWorldR :
-                                 rule.detectedCategory == PhysBoneCategory.Skirt ? 0.014f :
-                                 rule.detectedCategory == PhysBoneCategory.Hair ? 0.009f : 0.008f;
+                                 rule.detectedCategory == PhysBoneCategory.Skirt ? 0.018f :
+                                 rule.detectedCategory == PhysBoneCategory.Hair ? 0.012f : 0.010f;
                 rule.computedRadius = Mathf.Clamp(defaultR, settings.minPhysBoneRadius, settings.maxPhysBoneRadius) * invScale;
                 rule.computedRadiusCurve = BuildTaperedCurve(new[] { 1f, 1f, 1f, 1f, 1f }, settings.rootRadiusTaper);
                 return;
             }
 
-            // Fill missing bins via nearest valid neighbor
+            // Fill empty bins from nearest valid neighbor
             for (int i = 0; i < 5; i++)
             {
                 if (binRadii[i] >= 0f) continue;
@@ -516,18 +552,17 @@ namespace PenetrationPrevention.Editor
             var norms = new float[5];
             for (int i = 0; i < 5; i++)
             {
-                norms[i] = Mathf.Clamp(binRadii[i] / maxWorldR, 0.25f, 1f);
+                norms[i] = Mathf.Clamp(binRadii[i] / maxWorldR, 0.10f, 1f);
             }
             rule.computedRadiusCurve = BuildTaperedCurve(norms, settings.rootRadiusTaper);
         }
 
         private static AnimationCurve BuildTaperedCurve(float[] normBins, bool rootTaper)
         {
-            // Root taper sets radius=0 at t=0 (anchor) and ramps smoothly toward mid/tip,
-            // preventing anchor jitter, pop-out, and stiff movement.
+            // Keep root anchor at 0 when rootTaper is on, then ramp to full 1.0 mesh coverage across mid..tip
             float[] taperWeights = rootTaper
-                ? new[] { 0.0f, 0.42f, 0.85f, 1.0f, 0.90f }
-                : new[] { 0.65f, 0.85f, 1.0f, 1.0f, 0.95f };
+                ? new[] { 0.0f, 0.65f, 1.0f, 1.0f, 1.0f }
+                : new[] { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
 
             var keys = new Keyframe[5];
             for (int i = 0; i < 5; i++)
@@ -540,7 +575,6 @@ namespace PenetrationPrevention.Editor
             {
                 curve.SmoothTangents(i, 0f);
             }
-            // Clamp endpoint tangents so t=0 never dips below 0
             if (rootTaper)
             {
                 var k0 = curve.keys[0];
@@ -549,6 +583,24 @@ namespace PenetrationPrevention.Editor
                 curve.MoveKey(0, k0);
             }
             return curve;
+        }
+
+        private static void CollectMeshEnvelopeDistanceForBone(
+            Transform bone,
+            Vector3 segStart,
+            Vector3 segEnd,
+            Dictionary<Transform, List<Vector3>> boneVertexMap,
+            List<float> dest)
+        {
+            if (bone == null || !boneVertexMap.TryGetValue(bone, out var verts)) return;
+            // Sample densely (up to 512 vertices per bone) so offset mesh silhouettes are accurately captured
+            int step = Mathf.Max(1, verts.Count / 512);
+            for (int i = 0; i < verts.Count; i += step)
+            {
+                Vector3 closest = ColliderGeometryUtil.ClosestPointOnSegment(segStart, segEnd, verts[i]);
+                float d = Vector3.Distance(verts[i], closest);
+                if (d > 0.0005f) dest.Add(d);
+            }
         }
 
         /// <summary>
@@ -840,7 +892,8 @@ namespace PenetrationPrevention.Editor
                 : null;
             var attachmentPoints = GetAttachmentWorldPositions(chain);
 
-            var candidates = new List<(string id, float scoreDist, bool overlapWarn, string label)>();
+            var baseCandidates = new List<(string id, BodyRegion region, float scoreDist)>();
+            var outfitCandidates = new List<(string id, BodyRegion region, float scoreDist)>();
             var warnings = new List<string>();
 
             float rootScale = WorldColliderShape.GetUniformScale(chain.Root);
@@ -880,13 +933,10 @@ namespace PenetrationPrevention.Editor
                         float sdf = shape.SegmentSignedDistance(seg.WorldStart, seg.WorldEnd, segR, out _, out _);
                         if (sdf < minSurfaceDist) minSurfaceDist = sdf;
 
-                        // Conservative swing allowance so distant unrelated colliders aren't needlessly linked
                         float swingAllowance = Mathf.Min(seg.CumulativeLengthFromRoot * 0.55f, 0.16f) + settings.proximityMargin;
                         float reachDist = sdf - swingAllowance;
                         if (reachDist < minReachAdjustedDist) minReachAdjustedDist = reachDist;
 
-                        // Strict rest-pose inside check: if root or first joint center is already inside collider,
-                        // linking it causes violent pop-out and jitter!
                         float rawCenterSdf = shape.SegmentSignedDistance(seg.WorldStart, seg.WorldEnd, 0f, out _, out _);
                         if (rawCenterSdf < -0.008f) deeplyInsideSegments++;
 
@@ -909,7 +959,6 @@ namespace PenetrationPrevention.Editor
                         }
                     }
 
-                    // If more than half of the chain starts inside the collider in rest pose, skip it to prevent explosion
                     if (chain.Segments.Count > 0 && deeplyInsideSegments * 2 > chain.Segments.Count)
                     {
                         rootOrFirstInside = true;
@@ -924,7 +973,15 @@ namespace PenetrationPrevention.Editor
                         continue;
                     }
 
-                    candidates.Add((spec.id, minSurfaceDist, rootOrFirstInside, spec.label));
+                    if (spec.toggleHostObject == null)
+                    {
+                        baseCandidates.Add((spec.id, spec.region, minSurfaceDist));
+                    }
+                    else
+                    {
+                        outfitCandidates.Add((spec.id, spec.region, minSurfaceDist));
+                    }
+
                     if (rootOrFirstInside)
                     {
                         warnings.Add($"{spec.label}（根元ボーンがコライダー内部に重なっています）");
@@ -932,16 +989,31 @@ namespace PenetrationPrevention.Editor
                 }
             }
 
-            candidates.Sort((a, b) => a.scoreDist.CompareTo(b.scoreDist));
+            baseCandidates.Sort((a, b) => a.scoreDist.CompareTo(b.scoreDist));
+            outfitCandidates.Sort((a, b) => a.scoreDist.CompareTo(b.scoreDist));
 
             rule.assignedColliderIds.Clear();
-            int limit = settings.maxCollidersPerPhysBone > 0
-                ? Mathf.Min(settings.maxCollidersPerPhysBone, candidates.Count)
-                : candidates.Count;
+            var selectedRegions = new HashSet<BodyRegion>();
+            int baseLimit = settings.maxCollidersPerPhysBone > 0
+                ? Mathf.Min(settings.maxCollidersPerPhysBone, baseCandidates.Count)
+                : baseCandidates.Count;
 
-            for (int i = 0; i < limit; i++)
+            for (int i = 0; i < baseLimit; i++)
             {
-                rule.assignedColliderIds.Add(candidates[i].id);
+                rule.assignedColliderIds.Add(baseCandidates[i].id);
+                selectedRegions.Add(baseCandidates[i].region);
+            }
+
+            // Pair outfit-linked colliders matching selected base regions (or closest extra outfit regions),
+            // so when clothes are worn they guard the outfit surface, and when removed only base colliders remain!
+            int totalCap = settings.maxCollidersPerPhysBone > 0 ? settings.maxCollidersPerPhysBone * 2 : int.MaxValue;
+            foreach (var oc in outfitCandidates)
+            {
+                if (rule.assignedColliderIds.Count >= totalCap) break;
+                if (selectedRegions.Contains(oc.region) || rule.assignedColliderIds.Count < baseLimit)
+                {
+                    rule.assignedColliderIds.Add(oc.id);
+                }
             }
 
             rule.hasRestPoseOverlapWarning = warnings.Count > 0;
@@ -1149,31 +1221,42 @@ namespace PenetrationPrevention.Editor
             var existingColliders = avatarRoot.GetComponentsInChildren<VRCPhysBoneColliderBase>(true);
             report.ExistingSceneColliders = existingColliders.Length;
 
-            var activeSpecIds = new HashSet<string>();
+            var enabledSpecIds = new HashSet<string>();
             if (guard.colliderSpecs != null)
             {
                 foreach (var s in guard.colliderSpecs)
                 {
                     if (s != null && s.enabled && s.rootTransform != null)
                     {
-                        activeSpecIds.Add(s.id);
+                        enabledSpecIds.Add(s.id);
                     }
                 }
             }
-            report.GeneratedColliders = activeSpecIds.Count;
-            report.TotalColliders = report.ExistingSceneColliders + report.GeneratedColliders;
 
+            // Only count generated colliders actually referenced by enabled PhysBone rules (matches NDMF build!)
+            var usedSpecIds = new HashSet<string>();
             var ruleByPb = new Dictionary<VRCPhysBone, PhysBoneGuardRule>();
             if (guard.physBoneRules != null)
             {
                 foreach (var r in guard.physBoneRules)
                 {
-                    if (r != null && r.targetPhysBone != null && !ruleByPb.ContainsKey(r.targetPhysBone))
+                    if (r == null || r.targetPhysBone == null) continue;
+                    if (!ruleByPb.ContainsKey(r.targetPhysBone))
                     {
                         ruleByPb[r.targetPhysBone] = r;
                     }
+                    if (r.enabled && r.assignedColliderIds != null)
+                    {
+                        foreach (var cid in r.assignedColliderIds)
+                        {
+                            if (enabledSpecIds.Contains(cid)) usedSpecIds.Add(cid);
+                        }
+                    }
                 }
             }
+
+            report.GeneratedColliders = usedSpecIds.Count;
+            report.TotalColliders = report.ExistingSceneColliders + report.GeneratedColliders;
 
             var allPbs = avatarRoot.GetComponentsInChildren<VRCPhysBone>(true);
             var allRoots = new HashSet<Transform>(allPbs.Where(p => p != null).Select(p => p.rootTransform != null ? p.rootTransform : p.transform));
@@ -1193,7 +1276,7 @@ namespace PenetrationPrevention.Editor
                     {
                         foreach (var id in rule.assignedColliderIds)
                         {
-                            if (activeSpecIds.Contains(id)) addedCols++;
+                            if (usedSpecIds.Contains(id)) addedCols++;
                         }
                     }
                     if (rule.extraSceneColliders != null)

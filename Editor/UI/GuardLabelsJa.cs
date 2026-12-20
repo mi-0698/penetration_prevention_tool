@@ -51,7 +51,8 @@ namespace PenetrationPrevention.Editor
         {
             switch (pose)
             {
-                case TestPosePreset.Rest: return "通常姿勢";
+                case TestPosePreset.Rest: return "元姿勢";
+                case TestPosePreset.Stand: return "立ち";
                 case TestPosePreset.Sit: return "座り";
                 case TestPosePreset.Crouch: return "しゃがみ";
                 case TestPosePreset.LeanForward: return "前傾";
