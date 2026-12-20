@@ -1,6 +1,6 @@
 {
   "name": "com.mi-0698.penetration_prevention_tool",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "displayName": "Penetration_Prevention_Tool",
   "description": "PhysBoneの貫通対策をするツール",
   "unity": "2022.3",

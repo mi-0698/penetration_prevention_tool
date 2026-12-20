@@ -70,7 +70,7 @@ namespace PenetrationPrevention.Editor
 
             if (guard == null || EditorApplication.isPlayingOrWillChangePlaymode) return;
 
-            // Preserve active Test Pose preview seamlessly: restore -> refit/analyze -> re-apply test pose!
+            // Preserve active Test Pose preview seamlessly: StopPreview restores EVERY bone & outfit synchronously on the same frame!
             bool wasPreview = PenetrationSimulator.IsPreviewActive && PenetrationSimulator.ActiveGuard == guard;
             TestPosePreset savedPose = PenetrationSimulator.CurrentPose;
             float savedBlend = PenetrationSimulator.PoseBlend;

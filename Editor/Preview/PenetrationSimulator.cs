@@ -1,6 +1,8 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
@@ -35,12 +37,27 @@ namespace PenetrationPrevention.Editor
             public Vector3 LocalScale;
         }
 
+        private struct MaFollowerBinding
+        {
+            public Transform BaseBone;
+            public Transform MergeBone;
+            public Vector3 RelLocalPos;
+            public Quaternion RelRot;
+            public Vector3 OrigLocalScale;
+            public int Depth;
+        }
+
         private static PhysBonePenetrationGuard _activeGuard;
         private static Transform _activeAvatarRoot;
-        private static readonly Dictionary<Transform, TransformSnapshot> _snapshots = new Dictionary<Transform, TransformSnapshot>();
+        private static readonly List<(Transform tf, TransformSnapshot snap)> _snapshotList = new List<(Transform, TransformSnapshot)>();
+        private static readonly List<MaFollowerBinding> _maFollowerBindings = new List<MaFollowerBinding>();
+        private static readonly HashSet<Transform> _maFollowerTransforms = new HashSet<Transform>();
+        private static readonly List<Component> _pausedMergeArmatures = new List<Component>();
+        private static readonly List<Component> _pausedMoveIndeps = new List<Component>();
         private static readonly List<PenetrationHit> _lastHits = new List<PenetrationHit>();
 
-        public static bool IsPreviewActive => _activeGuard != null && _snapshots.Count > 0;
+        public static bool IsPreviewActive => _activeGuard != null && _snapshotList.Count > 0;
+        public static bool HasActiveModularAvatarLock => _pausedMergeArmatures.Count > 0 || _pausedMoveIndeps.Count > 0;
         public static PhysBonePenetrationGuard ActiveGuard => _activeGuard;
         public static IReadOnlyList<PenetrationHit> LastHits => _lastHits;
 
@@ -98,15 +115,21 @@ namespace PenetrationPrevention.Editor
             }
             else
             {
-                // Restore cleanly to rest pose before re-applying new pose & simulation
+                // Restore EVERY transform (base + outfits) cleanly to the exact initial rest snapshot first
                 RestoreSnapshotOnly();
             }
 
             CurrentPose = pose;
             PoseBlend = Mathf.Clamp01(blend);
 
+            // 1. Pose avatar base Humanoid bones
             ApplyHumanoidTestPose(guard, avatarRoot, CurrentPose, PoseBlend);
 
+            // 2. Follow all Modular Avatar MergeArmature & BoneProxy outfit bones directly from initial relative offsets
+            //    (Works regardless of MA LockMode, tracks instantly on the same frame, and NEVER accumulates drift!)
+            SyncModularAvatarFollowersToPose();
+
+            // 3. Simulate PhysBone sway (skipping MA-bound skeleton bones, simulating outfit skirts/ribbons/hair cleanly)
             if (SimulateSway)
             {
                 RunStaticSwaySimulation(guard, avatarRoot, GuardPreviewEnabled);
@@ -128,11 +151,17 @@ namespace PenetrationPrevention.Editor
 
         public static void StopPreview()
         {
-            if (_snapshots.Count > 0)
+            if (_snapshotList.Count > 0)
             {
                 RestoreSnapshotOnly();
-                _snapshots.Clear();
+                _snapshotList.Clear();
             }
+
+            // Re-enable & cleanly reinitialize MA ArmatureLock at the exact restored rest pose
+            ResumeAndResetModularAvatarLocks();
+
+            _maFollowerBindings.Clear();
+            _maFollowerTransforms.Clear();
             _activeGuard = null;
             _activeAvatarRoot = null;
             _lastHits.Clear();
@@ -219,30 +248,267 @@ namespace PenetrationPrevention.Editor
 
         private static void CaptureSnapshot(PhysBonePenetrationGuard guard, Transform avatarRoot)
         {
-            _snapshots.Clear();
+            _snapshotList.Clear();
+            _maFollowerBindings.Clear();
+            _maFollowerTransforms.Clear();
+            _pausedMergeArmatures.Clear();
+            _pausedMoveIndeps.Clear();
             _activeGuard = guard;
             _activeAvatarRoot = avatarRoot;
 
+            // 1. Snapshot EVERY transform under avatarRoot in top-down (parent-before-child) order
+            //    so "Restore Rest Pose" unconditionally reverts every single bone & outfit back to 0.000mm drift!
             foreach (var tf in avatarRoot.GetComponentsInChildren<Transform>(true))
             {
                 if (tf == null) continue;
-                _snapshots[tf] = new TransformSnapshot
+                _snapshotList.Add((tf, new TransformSnapshot
                 {
                     LocalPosition = tf.localPosition,
                     LocalRotation = tf.localRotation,
                     LocalScale = tf.localScale
-                };
+                }));
             }
+
+            // 2. Capture Modular Avatar MergeArmature & BoneProxy relative bindings AND temporarily pause MA's
+            //    background ArmatureLock during preview so it never corrupts its own offsets while switching poses.
+            CaptureAndPauseModularAvatarLocks(avatarRoot);
+        }
+
+        private static void CaptureAndPauseModularAvatarLocks(Transform avatarRoot)
+        {
+            if (avatarRoot == null) return;
+
+            var components = avatarRoot.GetComponentsInChildren<Component>(true);
+            for (int i = 0; i < components.Length; i++)
+            {
+                var comp = components[i];
+                if (comp == null) continue;
+                Type t = comp.GetType();
+                string typeName = t.Name;
+
+                if (typeName == "ModularAvatarMergeArmature")
+                {
+                    // Also bind (mergeTargetObject, mergeRoot) itself so MergeArmatures attached directly
+                    // to a moving bone (e.g. Head/Chest/Hips hat or outfit piece) follow the pose too!
+                    try
+                    {
+                        var targetObjProp = t.GetProperty("mergeTargetObject", BindingFlags.Public | BindingFlags.Instance);
+                        if (targetObjProp?.GetValue(comp) is GameObject baseRootGo &&
+                            baseRootGo != null &&
+                            baseRootGo.transform != comp.transform &&
+                            _maFollowerTransforms.Add(comp.transform))
+                        {
+                            Transform baseTf = baseRootGo.transform;
+                            _maFollowerBindings.Add(new MaFollowerBinding
+                            {
+                                BaseBone = baseTf,
+                                MergeBone = comp.transform,
+                                RelLocalPos = baseTf.InverseTransformPoint(comp.transform.position),
+                                RelRot = Quaternion.Inverse(baseTf.rotation) * comp.transform.rotation,
+                                OrigLocalScale = comp.transform.localScale,
+                                Depth = GetHierarchyDepth(comp.transform)
+                            });
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore reflection fallback
+                    }
+
+                    // Collect exact (baseBone, mergeBone) pairs via public GetBonesMapping()
+                    var getMapMethod = t.GetMethod("GetBonesMapping", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                    if (getMapMethod != null)
+                    {
+                        try
+                        {
+                            var pairsObj = getMapMethod.Invoke(comp, null) as IEnumerable;
+                            if (pairsObj != null)
+                            {
+                                foreach (var pair in pairsObj)
+                                {
+                                    if (pair == null) continue;
+                                    var pt = pair.GetType();
+                                    var f1 = pt.GetField("Item1");
+                                    var f2 = pt.GetField("Item2");
+                                    if (f1?.GetValue(pair) is Transform baseBone &&
+                                        f2?.GetValue(pair) is Transform mergeBone &&
+                                        baseBone != null && mergeBone != null &&
+                                        _maFollowerTransforms.Add(mergeBone))
+                                    {
+                                        _maFollowerBindings.Add(new MaFollowerBinding
+                                        {
+                                            BaseBone = baseBone,
+                                            MergeBone = mergeBone,
+                                            RelLocalPos = baseBone.InverseTransformPoint(mergeBone.position),
+                                            RelRot = Quaternion.Inverse(baseBone.rotation) * mergeBone.rotation,
+                                            OrigLocalScale = mergeBone.localScale,
+                                            Depth = GetHierarchyDepth(mergeBone)
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            // Ignore reflection errors if MA internals change
+                        }
+                    }
+
+                    // Temporarily pause MA's internal _lockController ONLY if it was enabled, without mutating serialized fields
+                    try
+                    {
+                        var ctrlField = t.GetField("_lockController", BindingFlags.NonPublic | BindingFlags.Instance);
+                        object ctrl = ctrlField?.GetValue(comp);
+                        if (ctrl != null)
+                        {
+                            var enabledProp = ctrl.GetType().GetProperty("Enabled", BindingFlags.Public | BindingFlags.Instance);
+                            if (enabledProp != null && enabledProp.CanRead && enabledProp.CanWrite &&
+                                enabledProp.GetValue(ctrl) is bool wasEnabled && wasEnabled)
+                            {
+                                enabledProp.SetValue(ctrl, false);
+                                _pausedMergeArmatures.Add(comp);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Safe fallback
+                    }
+                }
+                else if (typeName == "ModularAvatarBoneProxy")
+                {
+                    try
+                    {
+                        var targetProp = t.GetProperty("target", BindingFlags.Public | BindingFlags.Instance);
+                        if (targetProp?.GetValue(comp) is Transform targetBone && targetBone != null &&
+                            _maFollowerTransforms.Add(comp.transform))
+                        {
+                            _maFollowerBindings.Add(new MaFollowerBinding
+                            {
+                                BaseBone = targetBone,
+                                MergeBone = comp.transform,
+                                RelLocalPos = targetBone.InverseTransformPoint(comp.transform.position),
+                                RelRot = Quaternion.Inverse(targetBone.rotation) * comp.transform.rotation,
+                                OrigLocalScale = comp.transform.localScale,
+                                Depth = GetHierarchyDepth(comp.transform)
+                            });
+                        }
+                    }
+                    catch
+                    {
+                        // Safe fallback
+                    }
+                }
+                else if (typeName == "MAMoveIndependently")
+                {
+                    try
+                    {
+                        var mgrType = t.Assembly.GetType("nadena.dev.modular_avatar.core.armature_lock.MaMoveIndependentlyManager");
+                        var instProp = mgrType?.GetProperty("Instance", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                        object mgr = instProp?.GetValue(null);
+                        var deactMethod = mgrType?.GetMethod("Deactivate", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                        if (mgr != null && deactMethod != null)
+                        {
+                            deactMethod.Invoke(mgr, new object[] { comp });
+                            _pausedMoveIndeps.Add(comp);
+                        }
+                    }
+                    catch
+                    {
+                        // Safe fallback
+                    }
+                }
+            }
+
+            // Sort bindings parent-before-child so child outfit bones always follow updated parents
+            _maFollowerBindings.Sort((a, b) => a.Depth.CompareTo(b.Depth));
+        }
+
+        private static void SyncModularAvatarFollowersToPose()
+        {
+            for (int i = 0; i < _maFollowerBindings.Count; i++)
+            {
+                var b = _maFollowerBindings[i];
+                if (b.BaseBone == null || b.MergeBone == null) continue;
+                b.MergeBone.position = b.BaseBone.TransformPoint(b.RelLocalPos);
+                b.MergeBone.rotation = b.BaseBone.rotation * b.RelRot;
+                b.MergeBone.localScale = b.OrigLocalScale;
+            }
+        }
+
+        private static void ResumeAndResetModularAvatarLocks()
+        {
+            for (int i = 0; i < _pausedMergeArmatures.Count; i++)
+            {
+                var comp = _pausedMergeArmatures[i];
+                if (comp == null) continue;
+                try
+                {
+                    var resetMethod = comp.GetType().GetMethod("ResetArmatureLock", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+                    if (resetMethod != null)
+                    {
+                        resetMethod.Invoke(comp, null);
+                    }
+                    else
+                    {
+                        var ctrlField = comp.GetType().GetField("_lockController", BindingFlags.NonPublic | BindingFlags.Instance);
+                        object ctrl = ctrlField?.GetValue(comp);
+                        var enabledProp = ctrl?.GetType().GetProperty("Enabled", BindingFlags.Public | BindingFlags.Instance);
+                        bool isCompEnabled = comp is Behaviour beh && beh.enabled;
+                        enabledProp?.SetValue(ctrl, isCompEnabled);
+                    }
+                }
+                catch
+                {
+                    // Ignore
+                }
+            }
+            _pausedMergeArmatures.Clear();
+
+            for (int i = 0; i < _pausedMoveIndeps.Count; i++)
+            {
+                var comp = _pausedMoveIndeps[i];
+                if (comp == null) continue;
+                try
+                {
+                    if (comp is Behaviour beh && !beh.enabled) continue;
+                    var mgrType = comp.GetType().Assembly.GetType("nadena.dev.modular_avatar.core.armature_lock.MaMoveIndependentlyManager");
+                    var instProp = mgrType?.GetProperty("Instance", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                    object mgr = instProp?.GetValue(null);
+                    var actMethod = mgrType?.GetMethod("Activate", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (mgr != null && actMethod != null)
+                    {
+                        actMethod.Invoke(mgr, new object[] { comp });
+                    }
+                }
+                catch
+                {
+                    // Ignore
+                }
+            }
+            _pausedMoveIndeps.Clear();
+        }
+
+        private static int GetHierarchyDepth(Transform tf)
+        {
+            int d = 0;
+            while (tf != null && tf.parent != null)
+            {
+                d++;
+                tf = tf.parent;
+            }
+            return d;
         }
 
         private static void RestoreSnapshotOnly()
         {
-            foreach (var kv in _snapshots)
+            for (int i = 0; i < _snapshotList.Count; i++)
             {
-                if (kv.Key == null) continue;
-                kv.Key.localPosition = kv.Value.LocalPosition;
-                kv.Key.localRotation = kv.Value.LocalRotation;
-                kv.Key.localScale = kv.Value.LocalScale;
+                var (tf, snap) = _snapshotList[i];
+                if (tf == null) continue;
+                tf.localPosition = snap.LocalPosition;
+                tf.localRotation = snap.LocalRotation;
+                tf.localScale = snap.LocalScale;
             }
         }
 
@@ -625,6 +891,7 @@ namespace PenetrationPrevention.Editor
                     foreach (var seg in chain.Segments)
                     {
                         if (seg.ParentBone == null || seg.ChildBone == null) continue;
+                        if (_maFollowerTransforms.Contains(seg.ParentBone)) continue;
 
                         Vector3 parentPos = seg.ParentBone.position;
                         Vector3 childPos = seg.ChildBone.position;
